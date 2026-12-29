@@ -108,6 +108,18 @@ CREATE TABLE IF NOT EXISTS job_retry (
  account_key TEXT, operation TEXT, after_unix INTEGER NOT NULL,
  PRIMARY KEY(account_key,operation)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS search_roots (account_id TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TEMP TABLE IF NOT EXISTS place_scope (country_qid INTEGER, area TEXT NOT NULL);
+CREATE TEMP VIEW IF NOT EXISTS focused_accounts AS
+ SELECT a.id AS account_key,a.handle,0 AS depth
+ FROM place_scope s JOIN accounts a ON a.protected=0 AND a.handle<>''
+ LEFT JOIN location_countries g ON g.location=lower(trim(a.location))
+ WHERE (s.country_qid IS NULL OR g.country_qid=s.country_qid)
+  AND (s.area='' OR instr(lower(a.location),s.area)>0)
+  AND (SELECT count(*) FROM accounts other WHERE other.handle=a.handle)=1;
+CREATE TEMP VIEW IF NOT EXISTS queue_accounts AS
+ SELECT account_key,handle,depth FROM frontier WHERE NOT EXISTS (SELECT 1 FROM place_scope)
+ UNION ALL SELECT account_key,handle,depth FROM focused_accounts;
 CREATE VIEW IF NOT EXISTS reply_edges AS
  SELECT t.author_id AS replier_id, coalesce(nullif(t.parent_author_id,''),p.author_id,'') AS recipient_id,
  t.parent_handle AS recipient_handle, t.id AS reply_id, t.parent_id AS parent_id
@@ -256,9 +268,7 @@ func page(tx writer, data object, op, owner, source string) (string, bool, error
 		}
 		switch at(m, "__typename") {
 		case "Tweet":
-			if !isFollow(op) {
-				return tweet(tx, m, source)
-			}
+			return tweet(tx, m, source)
 		case "User":
 			_, err := account(tx, m)
 			return err
@@ -474,6 +484,13 @@ func expand(db writer, maxDepth int) error {
 	 WHERE coalesce(a.protected,0)=0 AND (a.id IS NULL OR (SELECT count(*) FROM accounts WHERE handle=s.handle)=1)`); err != nil {
 		return err
 	}
+	if _, err := db.Exec(`INSERT INTO frontier
+	 SELECT a.id,a.handle,0 FROM search_roots r JOIN accounts a ON a.id=r.account_id
+	 WHERE a.protected=0 AND a.handle<>''
+	 ON CONFLICT(account_key) DO UPDATE SET depth=0 WHERE depth>0`); err != nil {
+		return err
+	}
+
 	// Prefer known IDs over provisional handle references.
 	if _, err := db.Exec(`INSERT OR IGNORE INTO frontier SELECT a.id,a.handle,f.depth FROM frontier f
 	 JOIN accounts a ON a.handle=f.handle WHERE f.account_key LIKE '@%' AND a.protected=0
@@ -542,14 +559,14 @@ func pending(db *sql.DB, operations []string, depth, pages int, world bool) (job
 	 ),
 	 coverage AS MATERIALIZED (SELECT raw,count(*) AS n FROM sampled GROUP BY raw)
 	 SELECT f.account_key,coalesce(nullif(a.handle,''),f.handle),o.operation,coalesce(j.cursor,''),coalesce(j.pages,0)
-	 FROM frontier f CROSS JOIN options o LEFT JOIN jobs j ON j.account_key=f.account_key AND j.operation=o.operation
+	 FROM queue_accounts f CROSS JOIN options o LEFT JOIN jobs j ON j.account_key=f.account_key AND j.operation=o.operation
 	 LEFT JOIN accounts a ON a.id=f.account_key
 	 LEFT JOIN location_countries g ON (SELECT world FROM limits) AND g.location=lower(trim(a.location))
 	 LEFT JOIN countries co ON co.country_qid=g.country_qid
 	 LEFT JOIN job_retry retry ON retry.account_key=f.account_key AND retry.operation=o.operation
  LEFT JOIN coverage c ON c.raw=lower(trim(a.location))
 	 WHERE NOT EXISTS (SELECT 1 FROM claims x WHERE x.account_key=f.account_key AND x.operation=o.operation)
-	  AND NOT EXISTS (SELECT 1 FROM claims x JOIN frontier other ON other.account_key=x.account_key
+	  AND NOT EXISTS (SELECT 1 FROM claims x JOIN queue_accounts other ON other.account_key=x.account_key
 	   WHERE x.operation=o.operation AND other.handle=f.handle AND (x.account_key LIKE '@%' OR f.account_key LIKE '@%'))
 	  AND coalesce(retry.after_unix,0)<=unixepoch()
 	  AND f.depth<=(SELECT depth FROM limits) AND coalesce(j.finished,0)=0 AND coalesce(j.pages,0)<(SELECT pages FROM limits)
@@ -569,6 +586,8 @@ func pending(db *sql.DB, operations []string, depth, pages int, world bool) (job
 	return j, err
 }
 
+const searchFrom = "SearchFrom"
+
 func request(ctx context.Context, t template, j job) (*http.Request, error) {
 	if !handlePattern.MatchString(j.handle) {
 		return nil, errors.New("invalid account handle")
@@ -584,6 +603,9 @@ func request(ctx context.Context, t template, j job) (*http.Request, error) {
 	switch j.operation {
 	case "UserRepliesTimeline":
 		vars["screenName"] = j.handle
+	case searchFrom:
+		vars["rawQuery"] = "from:" + j.handle
+		vars["product"] = "Latest"
 	case "SearchByRawQuery":
 		vars["rawQuery"] = "to:" + j.handle + " filter:replies"
 		vars["product"] = "Latest"
@@ -737,7 +759,7 @@ func run(ctx context.Context, db *sql.DB, sessions map[string]map[string]templat
 
 func (d *dispatcher) worker(ctx context.Context, db *sql.DB, templates map[string]template, incoming, world bool, pages int, delay time.Duration) error {
 	var ops []string
-	for _, op := range []string{"UserRepliesTimeline", "Following", "Follows", "Followers", "SearchByRawQuery"} {
+	for _, op := range []string{"UserRepliesTimeline", "Following", "Follows", "Followers", "SearchByRawQuery", searchFrom} {
 		t, ok := templates[op]
 		if !ok || (op == "SearchByRawQuery" && !incoming) || (op == "Followers" && templates["Follows"].u != nil) {
 			continue
@@ -882,6 +904,13 @@ func savePage(db *sql.DB, j job, data object, depth int) error {
 	if _, err := tx.Exec("DELETE FROM job_retry WHERE account_key=? AND operation=?", j.key, j.operation); err != nil {
 		return err
 	}
+	if j.operation == searchFrom {
+		if _, err := tx.Exec("INSERT OR IGNORE INTO search_roots VALUES(?)", j.key); err != nil {
+			return err
+		}
+		depth = max(depth, 1)
+	}
+
 	if err := expand(tx, depth); err != nil {
 		return err
 	}
@@ -908,11 +937,18 @@ func mainErr() error {
 	dbPath := flag.String("db", "world.sqlite", "SQLite database")
 	seeds := flag.String("seeds", "world-seeds.txt", "Candidate seed handles, one per line")
 	live := flag.Bool("live", false, "Send requests using the supplied HAR session")
+	country := flag.String("country", "", "Search recent posts from indexed accounts in this Wikidata country Q-ID")
+	area := flag.String("area", "", "Search recent posts from indexed accounts whose profile location contains this text")
+	refresh := flag.Bool("refresh", false, "Restart focused searches from their first page")
 	incoming := flag.Bool("incoming", false, "Also search for publicly indexed incoming replies")
 	delay := flag.Duration("delay", 10*time.Second, "Minimum pause after each request")
 	pages := flag.Int("pages", 2, "Page limit per account and operation")
 	depth := flag.Int("depth", -1, "Maximum distance from a seed (-1 grows as needed)")
 	flag.Parse()
+	focused := *country != "" || strings.TrimSpace(*area) != ""
+	if *refresh && (!focused || !*live) {
+		return errors.New("-refresh requires -live and -country or -area")
+	}
 	if *world {
 		// World discovery spends its requests on more accounts at greater distance.
 		defaultPages := true
@@ -1042,15 +1078,43 @@ func mainErr() error {
 		}
 	}
 
+	if focused {
+		if err := setPlaceScope(db, *country, *area); err != nil {
+			return err
+		}
+		var candidates int
+		if err := db.QueryRow("SELECT count(*) FROM focused_accounts").Scan(&candidates); err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stderr, "Indexed accounts matching scope:", candidates)
+	}
 	if *live {
 		for key, templates := range sessions {
-			if err := addRepliesTemplate(templates); err != nil {
+			if focused {
+				t, ok := templates["SearchByRawQuery"]
+				if ok {
+					sessions[key] = map[string]template{searchFrom: t}
+				} else {
+					delete(sessions, key)
+				}
+			} else if err := addRepliesTemplate(templates); err != nil {
 				delete(sessions, key)
 				fmt.Fprintln(os.Stderr, "Skipping session:", err)
 			}
 		}
 		if len(sessions) == 0 {
+			if focused {
+				return errors.New("focused mode needs an authenticated SearchByRawQuery capture")
+			}
 			return errors.New("no sessions with a usable replies operation")
+		}
+		if focused {
+			*depth = 0
+			if *refresh {
+				if _, err := db.Exec(`UPDATE jobs SET cursor='',pages=0,finished=0 WHERE operation=? AND account_key IN (SELECT account_key FROM focused_accounts)`, searchFrom); err != nil {
+					return err
+				}
+			}
 		}
 		fmt.Fprintf(os.Stderr, "Sessions: %d\n", len(sessions))
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -1455,4 +1519,17 @@ func migrateGeography(db *sql.DB) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+func setPlaceScope(db *sql.DB, country, area string) error {
+	var countryID any
+	if country != "" {
+		id, err := strconv.ParseInt(strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(country)), "Q"), 10, 64)
+		if err != nil || id <= 0 {
+			return errors.New("-country requires a Wikidata country Q-ID such as Q142")
+		}
+		countryID = id
+	}
+	_, err := db.Exec("INSERT INTO place_scope VALUES (?,?)", countryID, strings.ToLower(strings.TrimSpace(area)))
+	return err
 }

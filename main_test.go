@@ -338,3 +338,50 @@ func TestCountryAliasesAndPostalQualifiers(t *testing.T) {
 		}
 	}
 }
+
+func TestFocusedSearchUsesWholeIndexAndFeedsFrontier(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`
+	 INSERT INTO accounts VALUES ('1','paris','','Paris, France','',0),
+	  ('2','lyon','','Lyon, France','',0),('3','paristexas','','Paris, TX','',0);
+	 INSERT INTO location_countries VALUES ('paris, france',142,'resolved',0),
+	  ('lyon, france',142,'resolved',0),('paris, tx',30,'resolved',0);
+	 INSERT INTO frontier VALUES ('3','paristexas',0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := setPlaceScope(db, "Q142", "Paris"); err != nil {
+		t.Fatal(err)
+	}
+	j, err := pending(db, []string{searchFrom}, 0, 1, true)
+	if err != nil || j.handle != "paris" {
+		t.Fatalf("scope chose %+v: %v", j, err)
+	}
+	u, _ := url.Parse("https://api.x.com/graphql/test/SearchByRawQuery")
+	req, err := request(context.Background(), template{u: u, vars: object{"rawQuery": "old", "cursor": "old"}}, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vars object
+	if err := decode(strings.NewReader(req.URL.Query().Get("variables")), &vars); err != nil {
+		t.Fatal(err)
+	}
+	if at(vars, "rawQuery") != "from:paris" || at(vars, "product") != "Latest" || at(vars, "cursor") != "" {
+		t.Fatalf("incorrect focused request: %v", vars)
+	}
+	var data object
+	payload := `{"timeline":{"instructions":[{"entries":[{"content":{"__typename":"Tweet","rest_id":"123","details":{"full_text":"hello"},"core":{"user_results":{"result":{"rest_id":"1","core":{"screen_name":"paris"}}}},"reply_to_user_results":{"rest_id":"4","result":{"rest_id":"4","core":{"screen_name":"replytarget"}}}}}]}]}}`
+	if err := decode(strings.NewReader(payload), &data); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePage(db, j, data, 0); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM frontier f JOIN reply_edges r ON r.recipient_id=f.account_key
+	 JOIN sightings s ON s.tweet_id=r.reply_id WHERE f.handle='replytarget' AND s.source='live:SearchFrom'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("search did not feed the broader queue: %d %v", n, err)
+	}
+	if _, err := pending(db, []string{searchFrom}, 0, 1, true); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("finished scope should have no further jobs: %v", err)
+	}
+}
