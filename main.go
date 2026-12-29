@@ -1,0 +1,1458 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+type object = map[string]any
+
+var (
+	handlePattern = regexp.MustCompile(`^[A-Za-z0-9_]{1,15}$`)
+	idPattern     = regexp.MustCompile(`^[0-9]+$`)
+)
+
+func obj(v any) object { m, _ := v.(object); return m }
+func str(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case json.Number:
+		return string(x)
+	}
+	return ""
+}
+
+func at(m object, keys ...string) string {
+	var v any = m
+	for _, k := range keys {
+		v = obj(v)[k]
+	}
+	return str(v)
+}
+func truth(v any) bool { b, _ := v.(bool); return b }
+func first(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func decode(r io.Reader, dst any) error {
+	d := json.NewDecoder(r)
+	d.UseNumber()
+	return d.Decode(dst)
+}
+
+const schema = `
+CREATE TEMP TABLE IF NOT EXISTS claims (account_key TEXT, operation TEXT, PRIMARY KEY(account_key,operation)) WITHOUT ROWID;
+CREATE TEMP TABLE IF NOT EXISTS steer_rules (field TEXT, weight INTEGER, patterns TEXT);
+CREATE TABLE IF NOT EXISTS accounts (
+ id TEXT PRIMARY KEY, handle TEXT COLLATE NOCASE, name TEXT NOT NULL, location TEXT NOT NULL,
+ bio TEXT NOT NULL, protected INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS account_handles ON accounts(handle);
+CREATE TABLE IF NOT EXISTS tweets (
+ id TEXT PRIMARY KEY, author_id TEXT NOT NULL, created_at TEXT NOT NULL, text TEXT NOT NULL,
+ lang TEXT NOT NULL, conversation_id TEXT NOT NULL, parent_id TEXT NOT NULL,
+ parent_author_id TEXT NOT NULL, parent_handle TEXT COLLATE NOCASE NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reply_authors ON tweets(author_id);
+CREATE INDEX IF NOT EXISTS parent_authors ON tweets(parent_author_id) WHERE parent_author_id<>'';
+CREATE INDEX IF NOT EXISTS parent_handles ON tweets(parent_handle) WHERE parent_author_id='' AND parent_handle<>'';
+CREATE INDEX IF NOT EXISTS unresolved_parents ON tweets(parent_id) WHERE parent_author_id='' AND parent_id<>'';
+CREATE TABLE IF NOT EXISTS sightings (
+ tweet_id TEXT, source TEXT, PRIMARY KEY(tweet_id,source)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS follow_edges (
+ follower_id TEXT, followed_id TEXT, PRIMARY KEY(follower_id,followed_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS followed_accounts ON follow_edges(followed_id);
+CREATE TABLE IF NOT EXISTS seeds (handle TEXT PRIMARY KEY COLLATE NOCASE) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS frontier (
+ account_key TEXT PRIMARY KEY, handle TEXT NOT NULL COLLATE NOCASE, depth INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS frontier_depth ON frontier(depth);
+CREATE INDEX IF NOT EXISTS frontier_handle ON frontier(handle);
+CREATE TABLE IF NOT EXISTS jobs (
+ account_key TEXT, operation TEXT, cursor TEXT NOT NULL, pages INTEGER NOT NULL,
+ finished INTEGER NOT NULL, PRIMARY KEY(account_key,operation)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS cooldown (slot INTEGER PRIMARY KEY CHECK(slot=1), until_unix INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS location_countries (
+ location TEXT PRIMARY KEY, country_qid INTEGER, status TEXT NOT NULL, checked INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS job_retry (
+ account_key TEXT, operation TEXT, after_unix INTEGER NOT NULL,
+ PRIMARY KEY(account_key,operation)
+) WITHOUT ROWID;
+CREATE VIEW IF NOT EXISTS reply_edges AS
+ SELECT t.author_id AS replier_id, coalesce(nullif(t.parent_author_id,''),p.author_id,'') AS recipient_id,
+ t.parent_handle AS recipient_handle, t.id AS reply_id, t.parent_id AS parent_id
+ FROM tweets t LEFT JOIN tweets p ON t.parent_id=p.id
+ WHERE t.parent_id<>'' OR t.parent_author_id<>'' OR t.parent_handle<>'';
+`
+
+type writer interface {
+	Exec(string, ...any) (sql.Result, error)
+}
+
+func account(tx writer, m object) (string, error) {
+	id := first(at(m, "rest_id"), at(m, "id_str"), at(m, "id"))
+	if !idPattern.MatchString(id) {
+		return "", nil
+	}
+	handle := first(at(m, "core", "screen_name"), at(m, "legacy", "screen_name"), at(m, "screen_name"))
+	name := first(at(m, "core", "name"), at(m, "legacy", "name"), at(m, "name"))
+	loc := first(at(m, "location", "location"), at(m, "legacy", "location"), at(m, "location"))
+	bio := first(at(m, "profile_bio", "description"), at(m, "legacy", "description"), at(m, "description"))
+	protected := truth(m["protected"]) || truth(obj(m["legacy"])["protected"]) || truth(obj(m["privacy"])["protected"])
+	_, err := tx.Exec(`INSERT INTO accounts VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+	 handle=coalesce(nullif(excluded.handle,''),handle), name=coalesce(nullif(excluded.name,''),name),
+	 location=coalesce(nullif(excluded.location,''),location), bio=coalesce(nullif(excluded.bio,''),bio),
+	 protected=max(excluded.protected,protected)`, id, handle, name, loc, bio, protected)
+	return id, err
+}
+
+func accountWithID(tx writer, profile object, id, handle string) (string, error) {
+	if at(profile, "rest_id") == "" && at(profile, "id_str") == "" && idPattern.MatchString(id) {
+		if profile == nil {
+			profile = object{}
+		}
+		profile["rest_id"] = id
+	}
+	if handlePattern.MatchString(handle) && profile != nil && at(profile, "screen_name") == "" {
+		profile["screen_name"] = handle
+	}
+	return account(tx, profile)
+}
+
+func tweet(tx writer, m object, source string) error {
+	id := first(at(m, "rest_id"), at(m, "id_str"), at(m, "id"))
+	if !idPattern.MatchString(id) {
+		return nil
+	}
+	authorResult := obj(obj(m["core"])["user_results"])
+	user := obj(authorResult["result"])
+	if user == nil {
+		user = obj(m["author"])
+	}
+	author, err := accountWithID(tx, user, at(authorResult, "rest_id"), "")
+	if err != nil || author == "" {
+		return err
+	}
+	parentUser := obj(m["reply_to_user_results"])
+	recipient := obj(parentUser["result"])
+	parent := first(at(m, "reply_to_results", "rest_id"), at(m, "legacy", "in_reply_to_status_id_str"), at(m, "in_reply_to", "status_id"))
+	parentAuthor := first(at(parentUser, "rest_id"), at(recipient, "rest_id"), at(m, "legacy", "in_reply_to_user_id_str"), at(m, "in_reply_to", "user_id"))
+	parentHandle := first(at(recipient, "core", "screen_name"), at(recipient, "legacy", "screen_name"), at(m, "legacy", "in_reply_to_screen_name"), at(m, "in_reply_to", "screen_name"))
+	if _, err = accountWithID(tx, recipient, parentAuthor, parentHandle); err != nil {
+		return err
+	}
+	body := first(at(m, "note_tweet", "note_tweet_results", "result", "text"), at(m, "details", "full_text"), at(m, "legacy", "full_text"), at(m, "text"))
+	_, err = tx.Exec(`INSERT INTO tweets SELECT ?,?,?,?,?,?,?,?,?
+	 WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE id=? AND protected=1)
+	 ON CONFLICT(id) DO UPDATE SET
+	 created_at=coalesce(nullif(created_at,''),excluded.created_at),
+	 text=CASE WHEN length(excluded.text)>length(text) THEN excluded.text ELSE text END,
+	 lang=coalesce(nullif(lang,''),excluded.lang), conversation_id=coalesce(nullif(conversation_id,''),excluded.conversation_id),
+	 parent_id=coalesce(nullif(parent_id,''),excluded.parent_id),
+	 parent_author_id=coalesce(nullif(parent_author_id,''),excluded.parent_author_id),
+	 parent_handle=coalesce(nullif(parent_handle,''),excluded.parent_handle)`,
+		id, author, first(at(m, "legacy", "created_at"), at(m, "created_at"), at(m, "details", "created_at_ms")),
+		body, first(at(m, "legacy", "lang"), at(m, "lang")), first(at(m, "legacy", "conversation_id_str"), at(m, "conversation_id")),
+		parent, parentAuthor, parentHandle, author)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec("INSERT OR IGNORE INTO sightings SELECT id,? FROM tweets WHERE id=?", source, id)
+	return err
+}
+
+func walk(v any, visit func(object) error) error {
+	switch x := v.(type) {
+	case object:
+		if err := visit(x); err != nil {
+			return err
+		}
+		for _, child := range x {
+			if err := walk(child, visit); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range x {
+			if err := walk(child, visit); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isFollow(op string) bool { return op == "Following" || op == "Follows" || op == "Followers" }
+func known(op string) bool {
+	return isFollow(op) || op == "UserRepliesTimeline" || op == "SearchByRawQuery" ||
+		op == "TweetResultByRestId" || op == "TweetDetail"
+}
+
+func page(tx writer, data object, op, owner, source string) (string, bool, error) {
+	var next string
+	hasTimeline := false
+	err := walk(data, func(m object) error {
+		if list, ok := m["instructions"].([]any); ok {
+			hasTimeline = true
+			for _, entry := range list {
+				instruction := obj(entry)
+				// Follow-list users must come from entries, not the enclosing profile.
+				for _, key := range []string{"entries", "entry", "moduleItems", "module_items"} {
+					err := walk(instruction[key], func(item object) error {
+						if first(at(item, "cursor_type"), at(item, "cursorType")) == "Bottom" {
+							next = at(item, "value")
+						}
+						if !isFollow(op) || !idPattern.MatchString(owner) ||
+							(first(at(item, "__typename"), at(item, "itemType")) != "TimelineUser") {
+							return nil
+						}
+						result := obj(item["user_results"])
+						id, err := accountWithID(tx, obj(result["result"]), at(result, "rest_id"), "")
+						if err != nil || id == "" || id == owner {
+							return err
+						}
+						from, to := owner, id
+						if op != "Following" {
+							from, to = id, owner
+						}
+						_, err = tx.Exec("INSERT OR IGNORE INTO follow_edges VALUES(?,?)", from, to)
+						return err
+					})
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+		switch at(m, "__typename") {
+		case "Tweet":
+			if !isFollow(op) {
+				return tweet(tx, m, source)
+			}
+		case "User":
+			_, err := account(tx, m)
+			return err
+		}
+		return nil
+	})
+	return next, hasTimeline, err
+}
+
+type (
+	header struct{ Name, Value string }
+	entry  struct {
+		Request struct {
+			Method, URL string
+			Headers     []header
+		}
+		Response struct {
+			Status  int
+			Content struct{ Text, Encoding string }
+		}
+	}
+)
+
+type template struct {
+	u       *url.URL
+	vars    object
+	headers http.Header
+}
+
+type inputs []string
+
+func (i *inputs) String() string     { return strings.Join(*i, ",") }
+func (i *inputs) Set(s string) error { *i = append(*i, s); return nil }
+
+func eachHAR(path string, f func(entry) error) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	d := json.NewDecoder(file)
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return errors.New("invalid HAR object")
+	}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return err
+		}
+		if key != "log" {
+			var ignored json.RawMessage
+			if err := d.Decode(&ignored); err != nil {
+				return err
+			}
+			continue
+		}
+		if token, err := d.Token(); err != nil || token != json.Delim('{') {
+			return errors.New("invalid HAR log")
+		}
+		for d.More() {
+			key, err := d.Token()
+			if err != nil {
+				return err
+			}
+			if key != "entries" {
+				var ignored json.RawMessage
+				if err := d.Decode(&ignored); err != nil {
+					return err
+				}
+				continue
+			}
+			if token, err := d.Token(); err != nil || token != json.Delim('[') {
+				return errors.New("invalid HAR entries")
+			}
+			for d.More() {
+				var e entry
+				if err := d.Decode(&e); err != nil {
+					return err
+				}
+				if err := f(e); err != nil {
+					return err
+				}
+			}
+			_, err = d.Token()
+			return err
+		}
+		return errors.New("missing HAR entries")
+	}
+	return errors.New("missing HAR log")
+}
+
+func importHAR(db *sql.DB, path string, sessions map[string]map[string]template) (map[string]int, error) {
+	stats := make(map[string]int)
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	err = eachHAR(path, func(e entry) error {
+		u, err := url.Parse(e.Request.URL)
+		if err != nil || u.Scheme != "https" || u.User != nil ||
+			(u.Host != "api.x.com" && u.Host != "x.com" && u.Host != "twitter.com" && u.Host != "api.twitter.com") ||
+			!strings.Contains(u.Path, "/graphql/") {
+			return nil
+		}
+		op := u.Path[strings.LastIndex(u.Path, "/")+1:]
+		if !known(op) || e.Request.Method == "OPTIONS" {
+			return nil
+		}
+		stats[fmt.Sprintf("%s/%d", op, e.Response.Status)]++
+		if e.Response.Status != http.StatusOK {
+			return nil
+		}
+		var vars object
+		if err := decode(strings.NewReader(u.Query().Get("variables")), &vars); err != nil {
+			return nil
+		}
+		if e.Request.Method == "GET" {
+			h := make(http.Header)
+			for _, item := range e.Request.Headers {
+				switch strings.ToLower(item.Name) {
+				case "authorization", "cookie", "x-csrf-token", "x-twitter-active-user", "x-twitter-auth-type", "x-twitter-client-language", "user-agent", "accept", "origin", "referer":
+					h.Add(item.Name, item.Value)
+				}
+			}
+			if key := sessionKey(u.Host, h); key != "" {
+				if sessions[key] == nil {
+					sessions[key] = make(map[string]template)
+				}
+				sessions[key][op] = template{u, vars, h}
+			}
+		}
+		var r io.Reader = strings.NewReader(e.Response.Content.Text)
+		if e.Response.Content.Encoding == "base64" {
+			r = base64.NewDecoder(base64.StdEncoding, r)
+		}
+		var body object
+		if err := decode(r, &body); err != nil || obj(body["data"]) == nil {
+			stats[op+"/no JSON data"]++
+			return nil
+		}
+		owner := first(at(vars, "userId"), at(vars, "user_id"), at(vars, "restId"))
+		if isFollow(op) && !idPattern.MatchString(owner) {
+			owner = first(at(body, "data", "user_result_by_screen_name", "result", "rest_id"), at(body, "data", "user", "result", "rest_id"))
+		}
+		_, _, err = page(tx, obj(body["data"]), op, owner, "har:"+op)
+		return err
+	})
+	if err != nil {
+		return stats, err
+	}
+	return stats, tx.Commit()
+}
+
+func importJSON(db *sql.DB, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var rows []object
+	if err := decode(f, &rows); err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, row := range rows {
+		var err error
+		if obj(row["author"]) != nil {
+			err = tweet(tx, row, "json:tweet export")
+		} else {
+			_, err = account(tx, row)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func readSeeds(db *sql.DB, path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM seeds; DELETE FROM frontier"); err != nil {
+		return err
+	}
+
+	for _, s := range strings.Fields(string(b)) {
+		s = strings.ToLower(strings.TrimPrefix(s, "@"))
+		if !handlePattern.MatchString(s) {
+			return errors.New("invalid handle in seed list")
+		}
+		if _, err := tx.Exec("INSERT OR IGNORE INTO seeds VALUES(?)", s); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func expand(db writer, maxDepth int) error {
+	if _, err := db.Exec(`INSERT OR IGNORE INTO frontier
+	 SELECT coalesce(a.id,'@'||s.handle),s.handle,0 FROM seeds s LEFT JOIN accounts a ON a.handle=s.handle
+	 WHERE coalesce(a.protected,0)=0 AND (a.id IS NULL OR (SELECT count(*) FROM accounts WHERE handle=s.handle)=1)`); err != nil {
+		return err
+	}
+	// Prefer known IDs over provisional handle references.
+	if _, err := db.Exec(`INSERT OR IGNORE INTO frontier SELECT a.id,a.handle,f.depth FROM frontier f
+	 JOIN accounts a ON a.handle=f.handle WHERE f.account_key LIKE '@%' AND a.protected=0
+	 AND (SELECT count(*) FROM accounts x WHERE x.handle=a.handle)=1`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`INSERT OR IGNORE INTO jobs
+	 SELECT a.id,j.operation,j.cursor,j.pages,j.finished FROM jobs j
+	 JOIN frontier provisional ON provisional.account_key=j.account_key
+	 JOIN accounts a ON a.handle=provisional.handle
+	 JOIN frontier confirmed ON confirmed.account_key=a.id
+	 WHERE j.account_key LIKE '@%' AND (SELECT count(*) FROM accounts x WHERE x.handle=a.handle)=1`); err != nil {
+		return err
+	}
+
+	for depth := 0; depth < maxDepth; depth++ {
+		_, err := db.Exec(`WITH current AS (SELECT * FROM frontier WHERE depth=?),
+		  neighbours(id,handle) AS (
+		   SELECT r.recipient_id,r.recipient_handle FROM reply_edges r JOIN current c ON r.replier_id=c.account_key
+		   UNION SELECT t.author_id,'' FROM current c JOIN tweets t ON t.parent_author_id=c.account_key
+		       WHERE t.parent_author_id<>''
+		   UNION SELECT t.author_id,'' FROM current c JOIN tweets p ON p.author_id=c.account_key
+		       JOIN tweets t ON t.parent_id=p.id WHERE t.parent_author_id='' AND t.parent_id<>''
+		   UNION SELECT t.author_id,'' FROM current c JOIN tweets t ON t.parent_handle=c.handle
+		       WHERE t.parent_author_id='' AND t.parent_handle<>''
+		       AND NOT EXISTS (SELECT 1 FROM tweets p WHERE p.id=t.parent_id)
+		   UNION SELECT e.followed_id,'' FROM follow_edges e JOIN current c ON e.follower_id=c.account_key
+		   UNION SELECT e.follower_id,'' FROM follow_edges e JOIN current c ON e.followed_id=c.account_key
+		  )
+		  INSERT INTO frontier
+		   SELECT coalesce(a.id,'@'||lower(n.handle)),coalesce(nullif(a.handle,''),n.handle),?
+		   FROM neighbours n LEFT JOIN accounts a ON a.id=n.id OR
+		    (n.id='' AND n.handle<>'' AND a.handle=n.handle AND (SELECT count(*) FROM accounts x WHERE x.handle=n.handle)=1)
+		   WHERE coalesce(a.protected,0)=0 AND coalesce(nullif(a.handle,''),n.handle)<>''
+		    AND (n.id='' OR a.id IS NOT NULL)
+		   ON CONFLICT(account_key) DO UPDATE SET depth=excluded.depth WHERE depth>excluded.depth`, depth, depth+1)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type job struct {
+	key, handle, operation, cursor string
+	pages, depthLimit              int
+}
+
+func pending(db *sql.DB, operations []string, depth, pages int, world bool) (job, error) {
+	var j job
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(operations)), ",")
+	args := []any{depth, pages, world}
+	for _, op := range operations {
+		args = append(args, op)
+	}
+	err := db.QueryRow(`WITH limits AS (SELECT ? AS depth, ? AS pages, ? AS world),
+	 options(operation) AS (SELECT DISTINCT value FROM json_each(json_array(`+marks+`))),
+	 sampled AS MATERIALIZED (
+	  SELECT DISTINCT j.account_key,lower(trim(a.location)) AS raw,g.country_qid
+	  FROM jobs j JOIN accounts a ON a.id=j.account_key
+	  LEFT JOIN location_countries g ON g.location=lower(trim(a.location))
+	  WHERE (SELECT world FROM limits) AND j.pages>0 AND trim(a.location)<>''
+	 ),
+	 countries AS MATERIALIZED (
+	  SELECT country_qid,count(*) AS n FROM sampled WHERE country_qid IS NOT NULL GROUP BY country_qid
+	 ),
+	 coverage AS MATERIALIZED (SELECT raw,count(*) AS n FROM sampled GROUP BY raw)
+	 SELECT f.account_key,coalesce(nullif(a.handle,''),f.handle),o.operation,coalesce(j.cursor,''),coalesce(j.pages,0)
+	 FROM frontier f CROSS JOIN options o LEFT JOIN jobs j ON j.account_key=f.account_key AND j.operation=o.operation
+	 LEFT JOIN accounts a ON a.id=f.account_key
+	 LEFT JOIN location_countries g ON (SELECT world FROM limits) AND g.location=lower(trim(a.location))
+	 LEFT JOIN countries co ON co.country_qid=g.country_qid
+	 LEFT JOIN job_retry retry ON retry.account_key=f.account_key AND retry.operation=o.operation
+ LEFT JOIN coverage c ON c.raw=lower(trim(a.location))
+	 WHERE NOT EXISTS (SELECT 1 FROM claims x WHERE x.account_key=f.account_key AND x.operation=o.operation)
+	  AND NOT EXISTS (SELECT 1 FROM claims x JOIN frontier other ON other.account_key=x.account_key
+	   WHERE x.operation=o.operation AND other.handle=f.handle AND (x.account_key LIKE '@%' OR f.account_key LIKE '@%'))
+	  AND coalesce(retry.after_unix,0)<=unixepoch()
+	  AND f.depth<=(SELECT depth FROM limits) AND coalesce(j.finished,0)=0 AND coalesce(j.pages,0)<(SELECT pages FROM limits)
+	  AND coalesce(a.protected,0)=0
+	  AND (f.account_key NOT LIKE '@%' OR NOT EXISTS (SELECT 1 FROM accounts x WHERE x.handle=f.handle))
+	  AND (o.operation NOT IN ('Following','Followers','Follows') OR a.id IS NOT NULL)
+	 ORDER BY CASE WHEN (SELECT world FROM limits) THEN coalesce(trim(a.location),'')='' END,
+	 CASE WHEN (SELECT world FROM limits) THEN g.country_qid IS NULL END,
+	 CASE WHEN g.country_qid IS NOT NULL THEN coalesce(co.n,0) END,
+	 CASE WHEN (SELECT world FROM limits) THEN coalesce(c.n,0) END,
+	 coalesce((SELECT sum(r.weight) FROM steer_rules r WHERE EXISTS (
+	  SELECT 1 FROM json_each(r.patterns) p WHERE instr(lower(CASE r.field
+	   WHEN 'location' THEN a.location WHEN 'bio' THEN a.bio WHEN 'name' THEN a.name
+	   WHEN 'handle' THEN f.handle END),p.value)>0
+	 )),0) DESC, f.depth,coalesce(j.pages,0),CASE o.operation WHEN 'UserRepliesTimeline' THEN 0 ELSE 1 END, f.handle,o.operation LIMIT 1`,
+		args...).Scan(&j.key, &j.handle, &j.operation, &j.cursor, &j.pages)
+	return j, err
+}
+
+func request(ctx context.Context, t template, j job) (*http.Request, error) {
+	if !handlePattern.MatchString(j.handle) {
+		return nil, errors.New("invalid account handle")
+	}
+	vars := make(object, len(t.vars))
+	for k, v := range t.vars {
+		vars[k] = v
+	}
+	delete(vars, "cursor")
+	if j.cursor != "" {
+		vars["cursor"] = j.cursor
+	}
+	switch j.operation {
+	case "UserRepliesTimeline":
+		vars["screenName"] = j.handle
+	case "SearchByRawQuery":
+		vars["rawQuery"] = "to:" + j.handle + " filter:replies"
+		vars["product"] = "Latest"
+	default:
+		matched := false
+		for _, k := range []string{"userId", "user_id", "restId", "screenName", "screen_name"} {
+			if original, ok := vars[k]; ok {
+				matched = true
+				if strings.HasPrefix(k, "screen") {
+					vars[k] = j.handle
+				} else if _, ok := original.(json.Number); ok {
+					vars[k] = json.Number(j.key)
+				} else {
+					vars[k] = j.key
+				}
+			}
+		}
+		if !matched {
+			return nil, errors.New("capture lacks a supported follow-list owner variable")
+		}
+	}
+	b, err := json.Marshal(vars)
+	if err != nil {
+		return nil, err
+	}
+	u := *t.u
+	q := u.Query()
+	q.Set("variables", string(b))
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+	if err != nil {
+		return nil, errors.New("invalid captured URL")
+	}
+	req.Header = t.headers.Clone()
+	return req, nil
+}
+
+func cooldownUntil(h http.Header, now time.Time) time.Time {
+	var until time.Time
+	if seconds, err := strconv.Atoi(h.Get("Retry-After")); err == nil && seconds >= 0 {
+		until = now.Add(time.Duration(seconds) * time.Second)
+	} else if t, err := http.ParseTime(h.Get("Retry-After")); err == nil {
+		until = t
+	}
+	if seconds, err := strconv.ParseInt(h.Get("x-rate-limit-reset"), 10, 64); err == nil {
+		if reset := time.Unix(seconds, 0); reset.After(until) {
+			until = reset
+		}
+	}
+	if !until.After(now) {
+		until = now.Add(5 * time.Minute)
+	}
+	return until.Add(time.Second)
+}
+
+func pause(ctx context.Context, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func sessionKey(host string, h http.Header) string {
+	if h.Get("Authorization") == "" || h.Get("Cookie") == "" || h.Get("X-Csrf-Token") == "" {
+		return ""
+	}
+	r := http.Request{Header: h}
+	if token, err := r.Cookie("auth_token"); err == nil && token.Value != "" {
+		return host + "\x00" + token.Value
+	}
+	return host + "\x00" + h.Get("Cookie")
+}
+
+type dispatcher struct {
+	mu        sync.Mutex
+	depth     int
+	autoDepth bool
+}
+
+func (d *dispatcher) claim(db *sql.DB, ops []string, pages int, world bool) (job, time.Time, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var until int64
+	if err := db.QueryRow("SELECT coalesce(max(until_unix),0) FROM cooldown").Scan(&until); err != nil {
+		return job{}, time.Time{}, err
+	}
+	if wait := time.Unix(until, 0); wait.After(time.Now()) {
+		return job{}, wait, nil
+	}
+	j, err := pending(db, ops, d.depth, pages, world)
+	for d.autoDepth && errors.Is(err, sql.ErrNoRows) {
+		var active, deepest int
+		if e := db.QueryRow("SELECT (SELECT count(*) FROM claims), coalesce(max(depth),0) FROM frontier").Scan(&active, &deepest); e != nil {
+			return job{}, time.Time{}, e
+		}
+		if active > 0 || deepest < d.depth {
+			break
+		}
+		if e := expand(db, d.depth+1); e != nil {
+			return job{}, time.Time{}, e
+		}
+		if e := db.QueryRow("SELECT coalesce(max(depth),0) FROM frontier").Scan(&deepest); e != nil {
+			return job{}, time.Time{}, e
+		}
+		if deepest <= d.depth {
+			break
+		}
+		d.depth++
+		fmt.Fprintln(os.Stderr, "Expanding to depth", d.depth)
+		j, err = pending(db, ops, d.depth, pages, world)
+	}
+	if err != nil {
+		return job{}, time.Time{}, err
+	}
+	j.depthLimit = d.depth
+	if _, err := db.Exec("INSERT INTO claims VALUES(?,?)", j.key, j.operation); err != nil {
+		return job{}, time.Time{}, err
+	}
+	return j, time.Time{}, nil
+}
+
+func (d *dispatcher) throttle(db *sql.DB, until time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, err := db.Exec(`INSERT INTO cooldown VALUES(1,?) ON CONFLICT(slot) DO UPDATE
+	 SET until_unix=max(until_unix,excluded.until_unix)`, until.Unix())
+	return err
+}
+
+func run(ctx context.Context, db *sql.DB, sessions map[string]map[string]template, incoming, world bool, depth, pages int, delay time.Duration) error {
+	d := dispatcher{depth: depth, autoDepth: depth < 0}
+	if d.autoDepth {
+		d.depth = 1
+	}
+	results := make(chan error, len(sessions))
+	for _, templates := range sessions {
+		go func() {
+			results <- d.worker(ctx, db, templates, incoming, world, pages, delay)
+		}()
+	}
+	var failures error
+	for range sessions {
+		failures = errors.Join(failures, <-results)
+	}
+	return failures
+}
+
+func (d *dispatcher) worker(ctx context.Context, db *sql.DB, templates map[string]template, incoming, world bool, pages int, delay time.Duration) error {
+	var ops []string
+	for _, op := range []string{"UserRepliesTimeline", "Following", "Follows", "Followers", "SearchByRawQuery"} {
+		t, ok := templates[op]
+		if !ok || (op == "SearchByRawQuery" && !incoming) || (op == "Followers" && templates["Follows"].u != nil) {
+			continue
+		}
+		if t.headers.Get("Authorization") == "" || t.headers.Get("Cookie") == "" || t.headers.Get("X-Csrf-Token") == "" {
+			fmt.Fprintf(os.Stderr, "%s skipped (capture lacks session headers)\n", op)
+			continue
+		}
+		ops = append(ops, op)
+	}
+	if len(ops) == 0 {
+		return errors.New("no supported request templates with session headers")
+	}
+	fmt.Fprintln(os.Stderr, "Enabled operations:", strings.Join(ops, ", "))
+	client := http.Client{Timeout: 40 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var nextRequest time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if wait := time.Until(nextRequest); wait > 0 {
+			if err := pause(ctx, wait); err != nil {
+				return err
+			}
+		}
+		j, wait, err := d.claim(db, ops, pages, world)
+		if errors.Is(err, sql.ErrNoRows) {
+			fmt.Fprintln(os.Stderr, "No ready jobs. Checking again in one minute.")
+			if err := pause(ctx, time.Minute); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !wait.IsZero() {
+			fmt.Fprintln(os.Stderr, "Rate limit until", wait.Format(time.RFC3339))
+			if err := pause(ctx, time.Until(wait)); err != nil {
+				return err
+			}
+			continue
+		}
+		err = d.fetch(ctx, db, &client, templates[j.operation], j, j.depthLimit)
+		sessionRejected := errors.Is(err, errSessionRejected)
+		if sessionRejected {
+			fmt.Fprintln(os.Stderr, "X rejected a session. Waiting five minutes before retrying that login.")
+		} else if err != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "%s @%s: %v. Retrying in five minutes.\n", j.operation, j.handle, err)
+			if _, retryErr := db.Exec("INSERT OR REPLACE INTO job_retry VALUES(?,?,unixepoch()+300)", j.key, j.operation); retryErr != nil {
+				return retryErr
+			}
+		}
+		if _, err := db.Exec("DELETE FROM claims WHERE account_key=? AND operation=?", j.key, j.operation); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		nextRequest = time.Now().Add(delay)
+		if sessionRejected {
+			nextRequest = time.Now().Add(5 * time.Minute)
+		}
+	}
+}
+
+func (d *dispatcher) fetch(ctx context.Context, db *sql.DB, client *http.Client, t template, j job, depth int) error {
+	req, err := request(ctx, t, j)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%s request failed (%T), job still queued", j.operation, err)
+	}
+	fmt.Fprintf(os.Stderr, "%s @%s page %d: %d\n", j.operation, j.handle, j.pages+1, resp.StatusCode)
+	if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == 200 && resp.Header.Get("x-rate-limit-remaining") == "0") {
+		wait := cooldownUntil(resp.Header, time.Now())
+		if err := d.throttle(db, wait); err != nil {
+			resp.Body.Close()
+			return err
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			resp.Body.Close()
+			return nil
+		}
+	}
+	if resp.StatusCode != 200 {
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return errSessionRejected
+		}
+		return fmt.Errorf("%s returned HTTP %d, job still queued", j.operation, resp.StatusCode)
+	}
+	var body object
+	err = decode(io.LimitReader(resp.Body, 32<<20), &body)
+	resp.Body.Close()
+	if errs, ok := body["errors"].([]any); ok && len(errs) > 0 {
+		for _, value := range errs {
+			if at(obj(value), "code") == "88" {
+				wait := cooldownUntil(resp.Header, time.Now())
+				if err := d.throttle(db, wait); err != nil {
+					return err
+				}
+				err = errRateLimit
+				break
+			}
+		}
+		if errors.Is(err, errRateLimit) {
+			return nil
+		}
+		return fmt.Errorf("%s returned GraphQL errors, job still queued", j.operation)
+	}
+	if err != nil || obj(body["data"]) == nil {
+		return fmt.Errorf("%s returned no JSON data, job still queued", j.operation)
+	}
+	return savePage(db, j, obj(body["data"]), depth)
+}
+
+var errRateLimit = errors.New("rate limited")
+var errSessionRejected = errors.New("session rejected")
+
+func savePage(db *sql.DB, j job, data object, depth int) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	next, found, err := page(tx, data, j.operation, j.key, "live:"+j.operation)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%s response contains no recognised timeline, job still queued", j.operation)
+	}
+	if _, err := tx.Exec("INSERT OR REPLACE INTO jobs VALUES(?,?,?,?,?)", j.key, j.operation, next, j.pages+1, next == "" || next == j.cursor); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM job_retry WHERE account_key=? AND operation=?", j.key, j.operation); err != nil {
+		return err
+	}
+	if err := expand(tx, depth); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func main() {
+	if err := mainErr(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func mainErr() error {
+	var hars, exports, steers inputs
+	flag.Var(&steers, "steer", "JSON priority rules (repeatable)")
+	world := flag.Bool("world", true, "Favour locations with fewer crawled accounts")
+	geo := flag.Bool("geo", true, "Resolve public profile locations via QLever during a live world crawl")
+	geoBatches := flag.Int("geo-batches", 0, "Resolve this many batches before crawling or exiting")
+	noSteer := flag.Bool("no-steer", false, "Ignore profile rules")
+	flag.Var(&hars, "har", "Explicit HAR instead of the data directory (repeatable)")
+	data := flag.String("data", "", "Directory of HAR files (defaults to ~/data)")
+	flag.Var(&exports, "json", "Earlier tweet or profile JSON export to import (repeatable)")
+	dbPath := flag.String("db", "world.sqlite", "SQLite database")
+	seeds := flag.String("seeds", "world-seeds.txt", "Candidate seed handles, one per line")
+	live := flag.Bool("live", false, "Send requests using the supplied HAR session")
+	incoming := flag.Bool("incoming", false, "Also search for publicly indexed incoming replies")
+	delay := flag.Duration("delay", 10*time.Second, "Minimum pause after each request")
+	pages := flag.Int("pages", 2, "Page limit per account and operation")
+	depth := flag.Int("depth", -1, "Maximum distance from a seed (-1 grows as needed)")
+	flag.Parse()
+	if *world {
+		// World discovery spends its requests on more accounts at greater distance.
+		defaultPages := true
+		flag.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "pages":
+				defaultPages = false
+			}
+		})
+		if defaultPages {
+			*pages = 1
+		}
+	}
+	if len(hars) == 0 {
+		if *data == "" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			*data = filepath.Join(home, "data")
+		}
+		entries, err := os.ReadDir(*data)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".har") {
+				hars = append(hars, filepath.Join(*data, e.Name()))
+			}
+		}
+	}
+	if flag.NFlag() == 0 {
+		fmt.Fprintln(os.Stderr, "Offline import. Use -live to send requests to X.")
+	}
+
+	if *pages < 1 || *depth < -1 || *delay < 10*time.Second {
+		return errors.New("require pages >= 1, depth >= -1, and delay >= 10s")
+	}
+	f, err := os.OpenFile(*dbPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(*dbPath+".crawl.lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := lockDatabase(lock); err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite3", *dbPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;"); err != nil {
+		return err
+	}
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+	if err := migrateGeography(db); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`
+	 CREATE TABLE IF NOT EXISTS resolver_version (version INTEGER PRIMARY KEY);
+	 UPDATE location_countries SET checked=0 WHERE country_qid IS NULL
+	  AND NOT EXISTS (SELECT 1 FROM resolver_version WHERE version=2);
+	 INSERT OR IGNORE INTO resolver_version VALUES (2);`); err != nil {
+		return err
+	}
+
+	if !*noSteer {
+		for _, path := range steers {
+			if err := loadSteer(db, path); err != nil {
+				return err
+			}
+		}
+	}
+	sessions := make(map[string]map[string]template)
+	for _, path := range exports {
+		if err := importJSON(db, path); err != nil {
+			return err
+		}
+	}
+	for _, path := range hars {
+		stats, err := importHAR(db, path, sessions)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stderr, filepath.Base(path), stats)
+	}
+	if *seeds != "" {
+		if err := readSeeds(db, *seeds); err != nil {
+			return err
+		}
+	}
+	initialDepth := *depth
+	if initialDepth < 0 {
+		initialDepth = 1
+	}
+	if err := expand(db, initialDepth); err != nil {
+		return err
+	}
+	geoClient := &http.Client{Timeout: 15 * time.Second}
+	if *geoBatches > 0 {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		for i := 0; i < *geoBatches; i++ {
+			if i > 0 {
+				if err := pause(ctx, time.Second); err != nil {
+					return err
+				}
+			}
+			n, err := geocodeBatch(ctx, db, geoClient, qleverWikidata)
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				break
+			}
+			fmt.Fprintf(os.Stderr, "Locations checked: %d\n", n)
+		}
+	}
+
+	if *live {
+		for key, templates := range sessions {
+			if err := addRepliesTemplate(templates); err != nil {
+				delete(sessions, key)
+				fmt.Fprintln(os.Stderr, "Skipping session:", err)
+			}
+		}
+		if len(sessions) == 0 {
+			return errors.New("no sessions with a usable replies operation")
+		}
+		fmt.Fprintf(os.Stderr, "Sessions: %d\n", len(sessions))
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		if *world && *geo {
+			ctx, cancel := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for {
+					wait := time.Minute
+					if _, err := geocodeBatch(ctx, db, geoClient, qleverWikidata); err != nil && ctx.Err() == nil {
+						fmt.Fprintln(os.Stderr, "Location lookup:", err)
+						var throttled qleverThrottle
+						if errors.As(err, &throttled) {
+							wait = max(wait, time.Until(throttled.until))
+						}
+					}
+					if pause(ctx, wait) != nil {
+						return
+					}
+				}
+			}()
+			defer func() { cancel(); <-done }()
+		}
+
+		if err := run(ctx, db, sessions, *incoming, *world, *depth, *pages, *delay); err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+	for _, table := range []string{"accounts", "tweets", "reply_edges", "follow_edges", "seeds", "frontier", "jobs"} {
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM " + table).Scan(&n); err != nil {
+			return err
+		}
+		fmt.Printf("%s\t%d\n", table, n)
+	}
+	return nil
+}
+
+func lockDatabase(f *os.File) error {
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return errors.New("could not obtain exclusive crawler lock for the database")
+	}
+	return nil
+}
+
+type steerRule struct {
+	Field    string
+	Weight   int
+	Contains []string
+}
+
+func loadSteer(db *sql.DB, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var rules []steerRule
+	if err := decode(f, &rules); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for i, rule := range rules {
+		switch rule.Field {
+		case "location", "bio", "name", "handle":
+		default:
+			return fmt.Errorf("%s: invalid field in rule %d", path, i+1)
+		}
+		if len(rule.Contains) == 0 {
+			return fmt.Errorf("%s: missing patterns in rule %d", path, i+1)
+		}
+		for j, pattern := range rule.Contains {
+			pattern = strings.ToLower(strings.TrimSpace(pattern))
+			if pattern == "" {
+				return fmt.Errorf("%s: empty pattern in rule %d", path, i+1)
+			}
+			rule.Contains[j] = pattern
+		}
+		patterns, err := json.Marshal(rule.Contains)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO steer_rules VALUES(?,?,?)", rule.Field, rule.Weight, string(patterns)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func addRepliesTemplate(templates map[string]template) error {
+	if _, exists := templates["UserRepliesTimeline"]; exists {
+		return nil
+	}
+	session := templates["SearchByRawQuery"]
+	if session.u == nil || session.u.Host != "api.x.com" ||
+		session.headers.Get("Authorization") == "" || session.headers.Get("Cookie") == "" ||
+		session.headers.Get("X-Csrf-Token") == "" {
+		return errors.New("need an authenticated api.x.com search or replies capture")
+	}
+	var spec struct {
+		Path      string
+		Variables object
+	}
+	f, err := os.Open("replies-template.json")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := decode(f, &spec); err != nil {
+		return err
+	}
+	templates["UserRepliesTimeline"] = template{
+		u:    &url.URL{Scheme: "https", Host: "api.x.com", Path: spec.Path},
+		vars: spec.Variables, headers: session.headers.Clone(),
+	}
+	return nil
+}
+
+const qleverWikidata = "https://qlever.dev/api/wikidata"
+
+type place struct {
+	id, country, region string
+}
+
+var locationAliases = map[string]string{
+	"usa": "United States", "u.s.a.": "United States", "uk": "United Kingdom", "u.k.": "United Kingdom",
+	"uae": "United Arab Emirates", "hashemite kingdom of jordan": "Jordan",
+	"nyc": "New York City", "cdmx": "Ciudad de México",
+	"ciudad autónoma de buenos aire": "Buenos Aires", "sao paulo": "São Paulo",
+}
+
+var usPostalCodes = strings.Split("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY", " ")
+
+func placeParts(raw string) []string {
+	parts := strings.Split(raw, ",")
+	if len(parts) > 3 {
+		return nil
+	}
+	for i, part := range parts {
+		part = strings.Join(strings.Fields(part), " ")
+		switch strings.ToLower(part) {
+		case "earth", "planet earth", "world", "worldwide", "city of angels", "milky way", "jupiter", "tierra", "africa", "europe", "asia", "internet", "everywhere", "nowhere", "congo", "korea", "america":
+			return nil
+		}
+		if len(part) < 2 || len(part) > 64 || !placeText.MatchString(part) {
+			return nil
+		}
+		if alias := locationAliases[strings.ToLower(part)]; alias != "" {
+			part = alias
+		}
+		if i > 0 && slices.Contains(usPostalCodes, part) {
+			part = "state:" + part
+		}
+		parts[i] = part
+	}
+	return parts
+}
+
+var placeText = regexp.MustCompile(`^[\p{L}\p{M} .’'\-]+$`)
+var qid = regexp.MustCompile(`^Q[1-9][0-9]*$`)
+
+func pickPlace(parts []string, matches map[string][]place) (place, string) {
+	if len(parts) == 0 {
+		return place{}, "ignored"
+	}
+	if len(parts) == 1 {
+		if strings.EqualFold(parts[0], "Georgia") {
+			return place{}, "ambiguous"
+		}
+		if country, status := exactCountry(matches[parts[0]]); status != "" {
+			return country, status
+		}
+	}
+	var result place
+	for _, candidate := range matches[parts[0]] {
+		valid := true
+		for _, qualifier := range parts[1:] {
+			agrees := false
+			if strings.HasPrefix(qualifier, "state:") {
+				// The city must also have a Wikidata match in the indicated country.
+				agrees = candidate.country == "Q30" || (qualifier == "state:CA" && candidate.country == "Q16")
+			}
+			hints := matches[qualifier]
+			if country, status := exactCountry(hints); status == "resolved" && !strings.EqualFold(qualifier, "Georgia") {
+				hints = []place{country}
+			}
+			for _, hint := range hints {
+				if hint.id == candidate.country || hint.id == candidate.region {
+					agrees = true
+					break
+				}
+			}
+			if !agrees {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+		if result.id == "" {
+			result = candidate
+			continue
+		}
+		if result.country != candidate.country {
+			return place{}, "ambiguous"
+		}
+		if result.id != candidate.id {
+			// The candidates agree on the country, but their local identities differ.
+			result.id = result.country
+			result.region = ""
+		}
+		// A place can have several administrative parents in Wikidata.
+		if result.region != candidate.region {
+			result.region = ""
+		}
+	}
+	if result.id == "" {
+		return place{}, "unresolved"
+	}
+	return result, "resolved"
+}
+
+func exactCountry(matches []place) (place, string) {
+	var country place
+	for _, candidate := range matches {
+		if candidate.id != candidate.country {
+			continue
+		}
+		if country.id != "" && country.id != candidate.id {
+			return place{}, "ambiguous"
+		}
+		country = candidate
+	}
+	if country.id != "" {
+		return country, "resolved"
+	}
+	return place{}, ""
+}
+
+type qleverThrottle struct{ until time.Time }
+
+func (t qleverThrottle) Error() string {
+	return "QLever rate limit until " + t.until.Format(time.RFC3339)
+}
+
+func lookupPlaces(ctx context.Context, client *http.Client, endpoint string, names map[string]bool) (map[string][]place, error) {
+	matches := make(map[string][]place)
+	if len(names) == 0 {
+		return matches, nil
+	}
+	var values strings.Builder
+	for name := range names {
+		if strings.HasPrefix(name, "state:") {
+			continue
+		}
+		for _, lang := range []string{"en", "es", "fr", "pt", "de", "it", "pl", "tr", "ru", "uk", "ar", "hi", "bn", "ja", "ko", "zh", "id"} {
+			fmt.Fprintf(&values, "(%s %s@%s)\n", strconv.Quote(name), strconv.Quote(name), lang)
+		}
+	}
+	query := `PREFIX wd: <http://www.wikidata.org/entity/>
+PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT DISTINCT ?name ?place ?country ?region WHERE {
+ VALUES (?name ?label) {` + values.String() + `}
+ ?place rdfs:label ?label .
+ { ?place wdt:P297 ?iso . BIND(?place AS ?country) }
+ UNION
+ { ?place wdt:P625 ?coordinate ; wdt:P17 ?country .
+   ?country wdt:P297 ?iso .
+   VALUES ?geographicType { wd:Q486972 wd:Q56061 }
+   ?place wdt:P31/wdt:P279* ?geographicType .
+   OPTIONAL { ?place wdt:P131 ?region . } }
+}`
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(query))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/sparql-query")
+	req.Header.Set("Accept", "application/sparql-results+json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, qleverThrottle{cooldownUntil(resp.Header, time.Now())}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("QLever returned HTTP %d", resp.StatusCode)
+	}
+	var data struct {
+		Results struct {
+			Bindings []map[string]struct{ Value string }
+		}
+	}
+	if err := decode(io.LimitReader(resp.Body, 8<<20), &data); err != nil {
+		return nil, err
+	}
+	if data.Results.Bindings == nil {
+		return nil, errors.New("QLever returned no SPARQL bindings array")
+	}
+	for _, row := range data.Results.Bindings {
+		entity := func(key string) string {
+			id, ok := strings.CutPrefix(row[key].Value, "http://www.wikidata.org/entity/")
+			if ok && qid.MatchString(id) {
+				return id
+			}
+			return ""
+		}
+		name := row["name"].Value
+		p := place{entity("place"), entity("country"), entity("region")}
+		if names[name] && p.id != "" && p.country != "" {
+			matches[name] = append(matches[name], p)
+		}
+	}
+	return matches, nil
+}
+
+func geocodeBatch(ctx context.Context, db *sql.DB, client *http.Client, endpoint string) (int, error) {
+	rows, err := db.QueryContext(ctx, `
+	 SELECT lower(trim(a.location)),min(trim(a.location))
+	 FROM accounts a
+	 LEFT JOIN location_countries g ON g.location=lower(trim(a.location))
+	 WHERE a.protected=0 AND trim(a.location)<>'' AND
+	  (g.location IS NULL OR (g.status<>'resolved' AND g.checked<unixepoch()-2592000))
+	 GROUP BY lower(trim(a.location))
+	 ORDER BY count(*) DESC,lower(trim(a.location)) LIMIT 32`)
+	if err != nil {
+		return 0, err
+	}
+	locations := make(map[string][]string)
+	names := make(map[string]bool)
+	for rows.Next() {
+		var key, raw string
+		if err := rows.Scan(&key, &raw); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		parts := placeParts(raw)
+		locations[key] = parts
+		for _, name := range parts {
+			names[name] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(locations) == 0 {
+		return 0, nil
+	}
+	matches, err := lookupPlaces(ctx, client, endpoint, names)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	for key, parts := range locations {
+		p, status := pickPlace(parts, matches)
+		var country any
+		if status == "resolved" {
+			id, err := strconv.ParseInt(strings.TrimPrefix(p.country, "Q"), 10, 64)
+			if err != nil {
+				return 0, err
+			}
+			country = id
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO location_countries VALUES (?,?,?,unixepoch())`, key, country, status); err != nil {
+			return 0, err
+		}
+	}
+	return len(locations), tx.Commit()
+}
+
+func migrateGeography(db *sql.DB) error {
+	var exists bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='geography')").Scan(&exists); err != nil || !exists {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
+	 INSERT OR IGNORE INTO location_countries
+	 SELECT location,CASE WHEN status='resolved' AND country GLOB 'Q[1-9]*'
+	  THEN CAST(substr(country,2) AS INTEGER) END,status,checked FROM geography;
+	 DROP TABLE geography;
+	`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
