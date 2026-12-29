@@ -25,6 +25,8 @@ Live replies use `UserRepliesTimeline`. The original world capture contained aut
 
 ## How the queue chooses
 
+<img width="600" height="362" alt="Weirdness-first graph search algorithm." src="https://github.com/user-attachments/assets/f3719877-c2d3-4552-94f1-30d4e2cde700" />
+
 The default world crawl starts with the seeds and accounts one hop away. It widens by a hop when there are no ready jobs within the current depth, no jobs in flight, and another layer of the graph is reachable. Use `-depth N` for a fixed maximum distance. The default in world mode is one page per account per operation. Use `-pages N` to collect more. If there is no ready work and the graph cannot widen, the program waits a minute and checks again.
 
 Among eligible accounts with a resolved country, the queue goes first to the country with the fewest accounts already fetched, then to the least-sampled supplied location. Several operations on the same account count once. An account found incidentally on somebody else's replies page enlarges the index. It only counts towards queue coverage when a job for that account has saved a page. Profiles with a location but no resolved country come after resolved profiles. Blank locations come last.
