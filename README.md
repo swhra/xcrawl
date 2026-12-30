@@ -1,6 +1,60 @@
 # xcrawl
 
-This is my local index of public accounts and conversations on X. I use it to find people in places I have heard less from and to follow what they are saying about particular events. The graph helps me find conversations and build a sample for closer reading. It cannot tell me by itself how common a view is among everyone in a country.
+*πολλῶν δ᾽ ἀνθρώπων ἴδεν ἄστεα καὶ νόον ἔγνω.*
+
+*He saw the cities of many men and came to know their minds.*
+
+Homer, *Odyssey*, I.3
+
+## Purpose
+
+This is my local index of public accounts and conversations on X. I am building it principally because I should like to know more of the minds of men in other parts of the world, particularly those parts about which I presently know very little.
+
+Much of what we learn about foreign peoples comes from people whose business it is to explain them to us: journalists, academics, diplomats, expatriates and the people I have elsewhere called countryologists. There is some usefulness in all of this, but it is a rather peculiar state of affairs that an Englishman wishing to know what the Persians think should spend quite so much of his time reading the writings of Americans about the Persians, when the Persians themselves are now quite readily accessible to him.
+
+There is also a difficulty with the ordinary means of finding people on the internet. If I search for Cuba, I shall find people talking about Cuba, many of whom are not in Cuba. If I search for the Cuban government, I shall find people with something to say about the Cuban government. Neither is quite what I want. I should rather find a Cuban who is talking about football, discover whom he talks to, and subsequently ascertain what he and his acquaintances think about the affairs of their country, if indeed they have anything to say about them.
+
+The order of inquiry matters. I want to find the people before deciding what I want to know about them.
+
+My interest is by no means exclusively political. I should like to know how people live, what they eat, what they find funny, what they do for one another, what difficulties they encounter and what they have accomplished. I am interested in the remarkable success of the Cubans in certain branches of medicine, for instance, and in the Gambians' ingenious means of conducting elections with marbles. There are presumably thousands of things of which I have never heard that other peoples could usefully teach us in England, and perhaps a few things we could teach them.
+
+### Knowing what people mean
+
+There is a further difficulty in understanding the speech of foreigners, even when we can translate their words.
+
+If an Englishman in his twenties, with a picture of an anthropomorphic animal in lieu of a photograph of himself, tells me that he wishes to abolish the monarchy, the police and several other English institutions, I have some means of understanding what sort of thing he is saying. He may have quite definite objections to these institutions, but he may also be expressing the more general view that life and the universe are not wholly to his liking. His remarks need not amount to a considered judgement of the merits of our form of government relative to any other.
+
+We possess a great deal of knowledge of our own countrymen which we bring to the interpretation of their speech without particularly noticing that we are doing so. We know something of their humour, their social circumstances, their habits, their grievances and the various stages of life through which they pass.
+
+We are liable to misunderstand foreigners because we lack much of this knowledge. We may attribute to the peculiarities of their country or government things which are quite ordinary features of human life. Conversely, we may fail to recognise grievances which really are peculiar to their circumstances.
+
+I hope that reading a greater variety of the ordinary conversations of foreign peoples, including conversations which have nothing whatever to do with politics, will help remedy this difficulty.
+
+### How I go about it
+
+The program begins with a broad collection of recent public posts, without stipulating a subject. It discovers further people through replies, followers and followed accounts, and continually introduces fresh starting points from broad searches.
+
+I have devised what I call a weirdness-first graph search. The name is slightly facetious. There is nothing necessarily weird about the people whom it finds. They are merely unfamiliar to me, or belong to places which are poorly represented in the index.
+
+Rather than allowing the crawl to spend most of its time in the largest and most readily accessible parts of the network, I give preference to countries about which the index knows least, and within those countries to places which it has sampled least. Some of the work is also devoted to accounts whose locations we have not yet been able to decipher, and to exploring further reaches of the graph.
+
+The principle is that my ignorance of a place is a reason to devote more resources to it, rather than fewer. The discovery of another hundred Americans is not necessarily as useful to my present purposes as the discovery of a single Gambian or Mongolian.
+
+The program preserves what it finds in a local SQLite database. Accounts, posts, replies, follow relationships and the circumstances in which material was collected are recorded separately. The original wording of people's supplied locations is retained alongside our attempts to identify those places geographically.
+
+The intention is to build an increasingly useful index through which I can find people in particular parts of the world, read what they have been saying, and return to them when something of interest happens.
+
+### What this is not
+
+This is not an opinion poll in the ordinary statistical sense. The people who use X are not a random sample of mankind, the people who supply usable locations are not a random sample of its users, and the people whom this program encounters are not a random sample of either.
+
+I am interested in the existence and character of opinions as well as their prevalence. These are different matters. It can be useful to discover that some Persian monarchists oppose foreign military intervention, for example, even if I cannot ascertain what proportion of Persian monarchists hold that view.
+
+The index can help me discover opinions which I had not previously encountered, disagreements within groups which I had supposed to be of one mind, and questions which had not occurred to me to ask. It cannot, merely by counting posts or accounts, tell me what proportion of a country holds a particular opinion.
+
+Nor do I suppose that reading people's public conversations is equivalent to visiting their countries or knowing them personally. But it seems a useful addition to the means by which an Englishman can acquire some acquaintance with the rest of mankind.
+
+---
 
 ## The database
 
@@ -321,3 +375,24 @@ GROUP BY a.id, a.handle, a.location
 ORDER BY cached_posts DESC, a.handle
 LIMIT 10;
 ```
+
+---
+
+## Interpreting the material
+
+The distinction between the discovery of people and the reading of their posts is important throughout this undertaking. An account discovered on a follow list is a lead. An account whose recent posts we have fetched is a source of material for reading. Neither is necessarily a person whose circumstances or opinions we understand.
+
+In examining the material from a particular country, I am interested in several things:
+
+- The number of distinct authors, rather than merely the number of posts.
+- The variety of places and conversational circles from which those authors come.
+- The languages in which they ordinarily converse.
+- The things they discuss when they are not discussing politics.
+- The arguments they make, including disagreements with people with whom they otherwise appear to have much in common.
+- The distinction between inhabitants of a country, people temporarily abroad, expatriates and their descendants.
+
+Where possible, I want to read a man's remarks in the context of his other remarks and the conversations in which they occurred. A single sentence, however accurately translated, may give a very poor account of what he means.
+
+The country inventory is principally a means of directing further inquiry. It tells me where I have found people, where I have material to read, and where I ought to look next. It is not a league table of the peoples of the world, nor a measure of their political opinions.
+
+The database is the means of the undertaking, not its end. I shall consider the program successful insofar as it helps me understand people whom I would otherwise have understood poorly, discover useful things which I would otherwise not have discovered, and avoid saying foolish things about countries of which I know little.
