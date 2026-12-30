@@ -2,96 +2,112 @@
 
 This is my local index of public accounts and conversations on X. I use it to find people in places I have heard less from and to follow what they are saying about particular events. The graph helps me find conversations and build a sample for closer reading. It cannot tell me by itself how common a view is among everyone in a country.
 
-## What is in the index so far
+## The database
 
-The database currently contains **5,457 accounts**, **12,550 distinct posts** and **8,870 directional reply records**. Of the accounts, **2,892** give a location, **4,064** have a bio, and **1,360** have usable country or territory matches across **68 places**. We have fetched accounts in **43** of those places.
+**Snapshot at 00:35 UTC on 30 December 2026.** The database contains **8,074 accounts**, **16,591 distinct posts** and **11,633 directional reply records**. Of the accounts, **4,046** give a location, **5,759** have a bio, and **1,844** have usable country or territory matches across **84 places**. We have fetched accounts in **62** of those places. This is a dated inventory of the database, and the queries below read its live contents.
 
-### Posts, connections and crawl progress
+### Posts and connections
 
-The post cache contains work by **4,710 different authors**, including people encountered through someone else's timeline. Stored timestamps run from 27 February 2016 to 30 December 2026, and 19 posts have no usable timestamp. The most frequent stored language codes are `en` 5,302, `es` 2,200, `pt` 1,543, `ja` 533, `fr` 515, `ar` 385, `tr` 242. 244 posts have no identified language in the archive, and 608 have service-specific codes omitted from the language summaries.
+The post cache contains work by **6,657 different authors**, including people encountered through someone else's timeline. **7,824 posts** have timestamps in the 24 hours before this snapshot. Stored timestamps run from 27 February 2016 to 30 December 2026, and 30 posts have no usable timestamp. The most frequent stored language codes are en 7,005, es 2,957, pt 1,857, ja 766, fr 756, ar 445, in 266. 315 posts have no identified language in the archive, and 772 have service-specific codes omitted from the language summaries.
 
-The crawl has saved **300 pages** for **300 distinct account keys**. Of those, **215** were reached beyond the starting roster and are still in the frontier. The frontier contains **1,678 entries**, including **1,306 beyond depth zero**. Saved live operations so far: `UserRepliesTimeline` (300 pages). There are **0 follow links** in the database. The replies archive includes **595 posts connecting profiles with different resolved countries**, across **223 directional country pairs**.
+The crawl has saved **374 pages** for **374 distinct account keys**. Of those, **260** were reached beyond the starting roster and are still in the frontier. The frontier contains **3,546 entries**, including **1,656 beyond depth zero**. The active roster contains **1,890 seeds**. Saved live operations: `UserRepliesTimeline` (374 pages). There are **0 follow links** in the database. The replies archive includes **780 posts connecting profiles with different resolved countries**, across **295 directional country pairs**.
 
-The import and crawl have left the following sightings: `live:UserRepliesTimeline` (12,208), `har:SearchByRawQuery` (393), `har:TweetResultByRestId` (1). A sighting records that an operation returned a particular tweet. The same tweet can appear under more than one operation, so the sighting counts do not add up to the number of distinct posts.
+The database records sightings by operation: `live:UserRepliesTimeline` (15,304), `har:SearchByRawQuery` (1,359), `har:TweetResultByRestId` (1). A sighting records that an operation returned a particular tweet. The same tweet can appear under more than one operation, so the sighting counts do not add up to the number of distinct posts.
 
 ### Country snapshot
 
-Of the accounts with locations, 1,360 have a usable resolved label, 125 have an ambiguous match, 359 have no match under the current rules, 240 have strings the resolver skipped 785 have no cached lookup and 13 have only a flag clue. This snapshot omits 10 accounts with dubious cached labels such as “World” or “Universe”. An unknown country can still have a useful place in the original profile.
+Of the accounts with locations, 1,844 have a usable resolved label, 154 have an ambiguous match, 409 have no match under the current rules, 311 have strings the resolver skipped, 17 have a flag clue alone and 1,301 have no cached lookup. This snapshot omits 10 accounts with dubious cached labels such as “World” or “Universe”. An unknown country can still have a useful place in the original profile.
 
 The examples below are profile strings, with account counts for each string. They describe where people say they are. Different spellings can still appear separately. **Fetched** counts accounts with at least one saved job page. **Posts** includes replies and other posts collected incidentally. **Main languages** shows up to two stored post-language codes and their counts for those authors. These are languages used in the cached posts, not a classification of the people.
 
 | Country | Indexed | Fetched | Posts | Main languages | Common supplied locations |
 |---|---:|---:|---:|---|---|
-| United States (Q30) | 346 | 57 | 1660 | en 1,341, es 82 | Washington, DC (17), Miami, FL (14), Florida, USA (13) |
-| Brazil (Q155) | 171 | 41 | 1111 | pt 900, es 44 | Rio de Janeiro, Brasil (20), Salvador, Brasil (13), São Paulo, Brasil (13) |
-| Kenya (Q114) | 94 | 12 | 382 | en 221, in 50 | Nairobi, Kenya (48), Nairobi (5), Eldoret, Kenya (3) |
-| South Africa (Q258) | 80 | 10 | 316 | en 191, in 26 | Johannesburg, South Africa (19), Pretoria, South Africa (8), Durban, South Africa (5) |
-| France (Q142) | 55 | 12 | 345 | fr 278, en 28 | Paris, France (16), Marseille, France (2), Montpellier, France (2) |
-| United Kingdom (Q145) | 54 | 11 | 303 | en 249, ar 17 | London, England (9), Glasgow, Scotland (3), Scotland (3) |
-| Argentina (Q414) | 52 | 12 | 312 | es 284, en 3 | Buenos Aires, Argentina (10), Ciudad Autónoma de Buenos Aire (5), Córdoba, Argentina (5) |
-| Nigeria (Q1033) | 52 | 12 | 367 | en 294, in 8 | Lagos, Nigeria (12), Abuja, Nigeria (5), Ibadan, Nigeria (4) |
-| Spain (Q29) | 52 | 14 | 381 | es 294, ca 5 | Barcelona, ESPAÑA (9), Madrid, Comunidad de Madrid (4), Barcelona, Cataluña (3) |
-| Canada (Q16) | 49 | 14 | 348 | en 278, fr 22 | Toronto, Ontario (12), Ontario, Canada (4), Montréal, Québec (2) |
-| Mexico (Q96) | 44 | 12 | 349 | es 251, pt 30 | rj (4), CDMX (3), Ciudad de México (2) |
-| Colombia (Q739) | 38 | 5 | 153 | es 138, en 5 | Bogotá, D.C., Colombia (8), Medellín, Colombia (7), Barranquilla, Colombia (5) |
-| India (Q668) | 33 | 7 | 191 | en 115, hi 25 | Bengaluru, India (4), Kolkata, India (3), bangalore (2) |
-| Paraguay (Q733) | 33 | 5 | 152 | es 144, pt 1 | Asuncion, Paraguay (8), Asunción, Paraguay (4), Asuncion - Paraguay (2) |
-| Japan (Q17) | 22 | 12 | 282 | ja 275, es 1 | tokyo (4), 愛知県 (3), 東京 (3) |
-| Turkey (Q43) | 20 | 6 | 111 | tr 92, en 10 | İstanbul, Türkiye (9), Ankara (1), Ankara - TÜRKİYE (1) |
-| Jordan (Q810) | 14 | 5 | 123 | ar 110, en 6 | Ajlun (2), Amman (2), المملكة الأردنية الهاشمية (2) |
-| Israel (Q801) | 13 | 4 | 104 | en 93, iw 6 | ישראל (3), US Embassy, Jerusalem, Israel (1) |
+| United States (Q30) | 437 | 57 | 1759 | en 1,422, es 88 | Miami, FL (19), Washington, DC (19), Florida, USA (14) |
+| Brazil (Q155) | 217 | 46 | 1267 | pt 1,038, en 48 | Rio de Janeiro, Brasil (23), São Paulo, Brasil (16), Salvador, Brasil (14) |
+| Kenya (Q114) | 111 | 16 | 494 | en 284, in 65 | Nairobi, Kenya (52), Nairobi (7), Nairobi Kenya (5) |
+| United Kingdom (Q145) | 103 | 20 | 548 | en 452, ar 17 | London, England (15), Glasgow, Scotland (5), Scotland (4) |
+| Nigeria (Q1033) | 97 | 18 | 542 | en 457, in 9 | Lagos, Nigeria (17), Abuja, Nigeria (7), Ibadan, Nigeria (7) |
+| France (Q142) | 83 | 18 | 518 | fr 422, en 40 | Paris, France (24), Montpellier, France (3), Ile-de-France, France (2) |
+| South Africa (Q258) | 82 | 10 | 318 | en 193, in 26 | Johannesburg, South Africa (20), Pretoria, South Africa (8), Durban, South Africa (6) |
+| Spain (Q29) | 77 | 21 | 585 | es 462, ca 15 | Barcelona, ESPAÑA (9), Madrid, Comunidad de Madrid (6), Madrid, España (4) |
+| Argentina (Q414) | 70 | 12 | 333 | es 303, en 3 | Buenos Aires, Argentina (15), Ciudad Autónoma de Buenos Aire (6), Córdoba, Argentina (6) |
+| Canada (Q16) | 61 | 15 | 406 | en 332, fr 25 | Toronto, Ontario (13), Ontario, Canada (4), Québec, Canada (3) |
+| Mexico (Q96) | 54 | 13 | 381 | es 270, pt 34 | Monterrey, Nuevo León (4), rj (4), CDMX (3) |
+| Colombia (Q739) | 48 | 6 | 189 | es 170, en 5 | Bogotá, D.C., Colombia (8), Medellín, Colombia (8), Barranquilla, Colombia (5) |
+| Japan (Q17) | 42 | 12 | 303 | ja 291, en 5 | tokyo (4), Tokyo, Japan (3), 愛知県 (3) |
+| India (Q668) | 38 | 7 | 196 | en 120, hi 25 | Bengaluru, India (4), Kolkata, India (3), bangalore (2) |
+| Paraguay (Q733) | 35 | 5 | 155 | es 147, pt 1 | Asuncion, Paraguay (8), Asunción, Paraguay (5), Asuncion - Paraguay (2) |
+| Turkey (Q43) | 21 | 6 | 112 | tr 93, en 10 | İstanbul, Türkiye (9), Ankara (1), Ankara - TÜRKİYE (1) |
+| Chile (Q298) | 19 | 2 | 68 | es 58, it 3 | Santiago, Chile (5), Santiago de Chile (4), Coquimbo, Chile (1) |
+| Venezuela (Q717) | 19 | 5 | 136 | es 119, en 4 | Caracas, Venezuela (5), Mérida, Venezuela (2), Caracas - Venezuela (1) |
+| Jordan (Q810) | 15 | 5 | 124 | ar 110, en 7 | Amman (3), Ajlun (2), المملكة الأردنية الهاشمية (2) |
+| Israel (Q801) | 14 | 4 | 105 | en 94, iw 6 | ישראל (3), US Embassy, Jerusalem, Israel (1) |
 | Poland (Q36) | 12 | 4 | 93 | tr 49, pl 21 | Gdansk, Poland (1), Gorzów Wielkopolski, Polska (1), Jastrzębie-Zdrój, Polska (1) |
-| Australia (Q408) | 8 | 5 | 119 | en 112, zxx 3 | Canberra, Australia (1), Fairy Hill, New South Wales (1), Melbourne, Victoria (1) |
+| Ireland (Q27) | 11 | 2 | 82 | en 57, es 17 | Donegal, Ireland (2), Dublin City, Ireland (2), Atha Cliatha, Ireland 🇮🇪 (1) |
+| Australia (Q408) | 9 | 5 | 120 | en 113, zxx 3 | Canberra, Australia (1), Fairy Hill, New South Wales (1), Melbourne, Victoria (1) |
+| Germany (Q183) | 9 | 3 | 86 | en 43, de 13 | Berlin, Deutschland (3), Aurich, Germany (1), Berlin, Germany (1) |
+| Saudi Arabia (Q851) | 9 | 2 | 49 | ar 46 | Kingdom of Saudi Arabia (3), المملكة العربية السعودية (3), Tabuk, Kingdom of Saudi Arabia (1) |
 | Botswana (Q963) | 8 | 0 | 11 | en 4, pl 1 | Gaborone (2), Botswana 🇧🇼 (1), Mosolotshane,Botswana 🇧🇼 (1) |
 | Ghana (Q117) | 7 | 1 | 29 | en 26, et 1 | Accra, Ghana (4), Greater Accra, Ghana (1), Ho, Ghana (1) |
-| Germany (Q183) | 6 | 3 | 83 | en 42, de 12 | Aurich, Germany (1), Berlin, Germany (1), Frankfurt am Main, Deutschland (1) |
-| Uganda (Q1036) | 6 | 1 | 26 | en 21, hi 1 | Kampala, Uganda (4), Bukoto,Kampala, Uganda🇺🇬 (1) |
-| Venezuela (Q717) | 5 | 3 | 78 | es 73 | Venezuela 🇻🇪 (1) |
+| Uganda (Q1036) | 7 | 1 | 27 | en 22, hi 1 | Kampala, Uganda (4), Bukoto,Kampala, Uganda🇺🇬 (1) |
+| United Arab Emirates (Q878) | 6 | 1 | 29 | zh 21, en 5 | Dubai, United Arab Emirates (6) |
+| Russia (Q159) | 5 | 1 | 31 | pt 19, ru 9 | Kazan, Russia (1), Moscovo, Rússia (1), Moscow, Russia (1) |
+| Cuba (Q241) | 4 | 2 | 73 | es 51, en 10 | La Habana, Cuba (1) |
+| Dominican Republic (Q786) | 4 | 1 | 24 | es 20, fr 1 | — |
 | Greece (Q41) | 4 | 1 | 25 | el 20, en 5 | Anatoliki Mani, Greece (1), Attiki, Greece (1), Pallini, Greece (1) |
+| Indonesia (Q252) | 4 | 1 | 28 | in 23, en 2 | Bandung, Indonesia (1) |
+| Peru (Q419) | 4 | 2 | 42 | en 22, es 11 | Cerro de Pasco - Perú (1), Pusi, Peru (1) |
+| Switzerland (Q39) | 4 | 1 | 27 | pt 17, en 2 | Geneva, Switzerland (2), Lugano, Switzerland (1) |
+| Uruguay (Q77) | 4 | 1 | 45 | es 30, zxx 7 | Montevideo, Uruguay (1) |
 | Yemen (Q805) | 4 | 2 | 49 | ar 46, en 1 | — |
-| Chile (Q298) | 3 | 0 | 5 | es 5 | Puerto Montt (1), Quillota, Chile (1), Santiago, Chile (1) |
-| Cuba (Q241) | 3 | 2 | 72 | es 50, en 10 | — |
-| Dominican Republic (Q786) | 3 | 1 | 23 | es 19, fr 1 | — |
+| Belgium (Q31) | 3 | 0 | 4 | fr 2, en 1 | Bruxelles, Belgique (1) |
+| China (Q148) | 3 | 1 | 24 | pt 21, eu 1 | Shenzhen, China (1) |
 | El Salvador (Q792) | 3 | 1 | 23 | es 15, en 3 | San Salvador, El Salvador (1) |
-| Ireland (Q27) | 3 | 1 | 22 | es 16, en 2 | Donegal, Ireland (2), Cork, Ireland (1) |
+| Hungary (Q28) | 3 | 1 | 24 | nl 18, en 4 | Budapest, Hungary (1) |
 | Italy (Q38) | 3 | 0 | 3 | en 3 | Piemonte Oblast, Italy (1) |
 | Maldives (Q826) | 3 | 1 | 23 | en 15, in 1 | — |
-| Saudi Arabia (Q851) | 3 | 1 | 23 | ar 21 | Kingdom of Saudi Arabia (2), Tabuk, Kingdom of Saudi Arabia (1) |
-| Switzerland (Q39) | 3 | 0 | 3 | en 2, in 1 | Geneva, Switzerland (2) |
-| United Arab Emirates (Q878) | 3 | 0 | 4 | en 2, tr 1 | Dubai, United Arab Emirates (3) |
-| Uruguay (Q77) | 3 | 1 | 44 | es 29, zxx 7 | Montevideo, Uruguay (1) |
+| New Zealand (Q664) | 3 | 1 | 24 | en 21 | — |
+| Norway (Q20) | 3 | 2 | 42 | en 21, nl 16 | Norge (1) |
+| Panama (Q804) | 3 | 1 | 23 | es 8, en 7 | — |
+| State of Palestine (Q219060) | 3 | 1 | 49 | en 30, ar 19 | Palestine (2) |
+| Ukraine (Q212) | 3 | 1 | 44 | en 25, uk 19 | Україна (2), Kyiv, Ukraine (1) |
 | Austria (Q40) | 2 | 1 | 23 | de 15, en 4 | Österreich (2) |
-| Belgium (Q31) | 2 | 0 | 3 | en 1, fr 1 | — |
-| China (Q148) | 2 | 1 | 23 | pt 21, eu 1 | — |
 | Ecuador (Q736) | 2 | 1 | 22 | es 19, en 1 | Quito, Ecuador (1) |
 | Egypt (Q79) | 2 | 0 | 2 | fr 1, ar 1 | Dahab, Égypte (1) |
-| Hungary (Q28) | 2 | 1 | 23 | nl 18, en 3 | — |
+| Finland (Q33) | 2 | 0 | 2 | en 2 | Turku, Finland (1) |
+| Guatemala (Q774) | 2 | 1 | 22 | es 17, pt 2 | — |
+| Hong Kong (Q8646) | 2 | 1 | 21 | zh 19, ja 2 | — |
+| Kazakhstan (Q232) | 2 | 1 | 22 | ru 20, zxx 1 | — |
+| Lebanon (Q822) | 2 | 1 | 22 | en 14, zxx 6 | Beirut, Lebanon (1) |
 | Namibia (Q1030) | 2 | 0 | 2 | en 2 | — |
 | Netherlands (Q55) | 2 | 0 | 2 | nl 1, en 1 | — |
-| Norway (Q20) | 2 | 2 | 41 | en 20, nl 16 | Norge (1) |
-| Panama (Q804) | 2 | 0 | 3 | es 2, in 1 | — |
+| Philippines (Q928) | 2 | 1 | 22 | es 19, pt 1 | caba (2) |
+| Portugal (Q45) | 2 | 1 | 23 | en 22, pt 1 | Lisboa, Portugal (1), Lisbon, Portugal (1) |
 | Puerto Rico (Q1183) | 2 | 0 | 2 | es 2 | Bayamón, Puerto Rico (1), San Juan, Puerto Rico (1) |
 | Qatar (Q846) | 2 | 2 | 81 | en 43, ar 18 | Doha, Qatar (2) |
-| State of Palestine (Q219060) | 2 | 1 | 48 | en 29, ar 19 | Palestine (1) |
+| Singapore (Q334) | 2 | 1 | 44 | zh 40, zxx 2 | — |
 | Sweden (Q34) | 2 | 1 | 39 | en 34, zxx 4 | Gothenburg, Sweden (1), Stockholm, Sweden (1) |
 | Thailand (Q869) | 2 | 0 | 2 | en 2 | Phuket, Thailand (1) |
-| Finland (Q33) | 1 | 0 | 1 | en 1 | Turku, Finland (1) |
-| Hong Kong (Q8646) | 1 | 0 | 1 | zh 1 | — |
+| Vietnam (Q881) | 2 | 1 | 28 | en 26, tl 1 | Da Nang, Vietnam (1) |
+| Burkina Faso (Q965) | 1 | 0 | 1 | en 1 | — |
+| Costa Rica (Q800) | 1 | 0 | 1 | es 1 | Costa Rica 🇨🇷 (1) |
+| Honduras (Q783) | 1 | 1 | 53 | es 47, zxx 3 | — |
+| Iraq (Q796) | 1 | 0 | 3 | en 3 | — |
 | Kuwait (Q817) | 1 | 0 | 3 | ar 2, en 1 | — |
 | Liechtenstein (Q347) | 1 | 0 | 1 | en 1 | Vaduz, Liechtenstein (1) |
 | Madagascar (Q1019) | 1 | 0 | 1 | es 1 | Antananarivo (1) |
 | Malaysia (Q833) | 1 | 0 | 1 | es 1 | Kuala Lumpur, Malasia (1) |
+| Mauritius (Q1027) | 1 | 0 | 1 | fr 1 | — |
+| Mongolia (Q711) | 1 | 1 | 20 | en 13, it 1 | — |
+| North Korea (Q423) | 1 | 1 | 20 | en 19 | — |
 | Pakistan (Q843) | 1 | 0 | 1 | en 1 | Karachi, Pakistan (1) |
-| Portugal (Q45) | 1 | 1 | 22 | en 22 | Lisbon, Portugal (1) |
-| Russia (Q159) | 1 | 1 | 22 | pt 19, ru 1 | Moscovo, Rússia (1) |
-| Singapore (Q334) | 1 | 0 | 1 | en 1 | — |
 | Slovakia (Q214) | 1 | 0 | 1 | en 1 | EU, Slovakia (1) |
+| South Korea (Q884) | 1 | 1 | 21 | ko 15, en 5 | — |
 | Turks and Caicos Islands (Q18221) | 1 | 0 | 3 | en 3 | — |
-| Ukraine (Q212) | 1 | 0 | 1 | en 1 | Kyiv, Ukraine (1) |
 | Zambia (Q953) | 1 | 0 | 1 | en 1 | Lusaka, Zambia (1) |
 | Zimbabwe (Q954) | 1 | 0 | 1 | en 1 | Bulawayo, Zimbabwe (1) |
 
-The [country inventory query](#country-inventory) reads the live database. The figures above are held at the stated time so we have a record of what the crawl had accomplished.
+The [country inventory query](#country-inventory) reads the live database. Use it to compare the dated inventory with what is in the database now.
 
 ## Running it
 
@@ -108,11 +124,17 @@ The crawler reads the `.har` files directly in `~/data`. Use `-data /path/to/cap
 
 ## What it follows
 
-The starting roster is `world-seeds.txt`, a fixed list drawn from public authors in the original capture. `-seeds PATH` selects a different roster of handles, one per line. This rebuilds the frontier from those seeds while retaining the account index, posts, connections and jobs already saved.
+### The starting roster
+
+The handles in `world-seeds.txt` come from a brute search on X's **Latest** tab for `-filter:retweets`. There is no particular significance to the restriction. The search box needs an actual query, and there is no blank query meaning “give me everything”, so excluding retweets seemed as innocuous and defensible a condition as any. This gives the crawl a broad opening on recent public posts. It still reflects what X returned at the time, who was posting then, and which pages were captured.
+
+When xcrawl imports a HAR, it appends any new handles found in supported public profile, search, timeline, conversation or follow-list responses. It keeps the existing roster and deduplicates handles without regard to case. A capture of loaded profiles from places that are thin in the index can give the world crawl new starting points. The seed file contains only handles and can be used directly without the captures or database.
+
+A live run using the data directory checks it every 30 seconds for new or changed HARs. Newly imported handles join the active frontier straight away when the default seed file is in use. Use `-seeds PATH` for a different active roster. HAR imports still build up the default file, but the current crawl keeps the selected roster. Session credentials and request templates are loaded at startup, so restart to use a new login or enable an operation from a newly added capture. The account index, posts, links and saved jobs carry over.
 
 A replies page supplies the target account's posts and some surrounding conversation. The crawler records accounts and directed reply links as it finds them. Follow-list entries can add accounts and directed follow links before any tweet is fetched from those accounts. Partial records are merged by numeric account ID when more details arrive. Accounts with handles can be queued for replies, and accounts whose profiles are marked protected are excluded from the live queue.
 
-Live replies use `UserRepliesTimeline`. The original world capture contained authenticated search requests, so `replies-template.json` supplies the missing replies operation path and variables for the same X host. A fresh authenticated replies capture is the first thing to try if X changes the operation or rejects the old session. Follow lists need authenticated captures of the corresponding `Following`, `Follows` or `Followers` operation. If the terminal lists only `UserRepliesTimeline`, the run is collecting reply links and has no live follow-list operation enabled. Add `-incoming` to try collecting publicly indexed incoming replies through the captured search operation.
+Live replies use `UserRepliesTimeline`. If a capture has authenticated search requests but no replies template, `replies-template.json` supplies the missing replies operation path and variables for the same X host. A fresh authenticated replies capture is the first thing to try if X changes the operation or rejects the old session. Follow lists need authenticated captures of the corresponding `Following`, `Follows` or `Followers` operation. If the terminal lists only `UserRepliesTimeline`, the run is collecting reply links and has no live follow-list operation enabled. Add `-incoming` to try collecting publicly indexed incoming replies through the captured search operation.
 
 ## Looking for posts in a particular place
 
@@ -130,7 +152,7 @@ I want to use each response nose to tail, as at St John. A profile or follow-lis
 
 ## How the queue chooses
 
-<img width="600" height="432" alt="Weirdness-first graph search algorithm." src="https://github.com/user-attachments/assets/0f3c624c-1a1f-4d51-9935-1c2fcb34cfa7" />
+<img width="600" height="432" alt="Weirdness-first graph search algorithm." src="https://github.com/user-attachments/assets/9acd10b5-11e4-4671-88e4-262b29d65a0a" />
 
 The default world crawl starts with the seeds and accounts one hop away. It widens by a hop when there are no ready jobs within the current depth, no jobs in flight, and another layer of the graph is reachable. Use `-depth N` for a fixed maximum distance. The default in world mode is one page per account per operation. Use `-pages N` to collect more. If there is no ready work and the graph cannot widen, the program waits a minute and checks again.
 
@@ -140,23 +162,17 @@ Once geographic priority is tied, optional steering rules apply, followed by dep
 
 ## Places
 
-The original profile text stays in `accounts.location`. During a live world crawl, a separate worker sends up to 32 distinct place strings per batch to the Wikidata QLever endpoint. It takes strings attached to reachable accounts we have not fetched first, then more common strings. Before calling QLever, it checks `country-reference.tsv`, a compact set of [country codes, names and Wikidata IDs](https://github.com/datasets/country-codes). This can interpret explicit country suffixes, translated country names and common abbreviations even while QLever is rate-limited. A flag on its own is kept as a hint without assigning a country. An explicit place and a conflicting flag are left ambiguous. It expands common aliases such as USA, checks qualifiers such as the country in Paris, France, and can use a US postal suffix when Wikidata also returns a matching US place. The cache leaves cases unresolved when evidence points to different countries. A declared place is a clue to where the account is based.
+The original profile text stays in `accounts.location`. During a live world crawl, a separate worker sends up to 32 distinct place strings per batch to the Wikidata QLever endpoint. It takes strings attached to reachable accounts we have not fetched first, then more common strings. Before calling QLever, it checks `country-reference.tsv`, a compact set of [country codes, names and Wikidata IDs](https://github.com/datasets/country-codes). This can interpret explicit country suffixes, translated country names and common abbreviations even while QLever is rate-limited. A flag on its own is kept as a hint without assigning a country. An explicit place and a conflicting flag are left ambiguous. It expands common aliases such as USA, checks qualifiers such as the country in Paris, France, and can use a US postal suffix when Wikidata also returns a matching US place. The cache leaves cases unresolved when evidence points to different countries. Bare Georgia, Granada and Jersey are examples of cases where a name alone can mislead. Declared locations are clues to where accounts are based.
 
 The cache is `location_countries`. It is keyed by the profile string after SQLite trimming and lowercasing, and stores the numeric part of the Wikidata country ID. France is `142`, as in `Q142`. A missing cache row means the string is unchecked. Cache statuses include `resolved`, `ambiguous`, `unresolved` and `ignored`. Some cached results predate stricter rules, so check odd labels before using them in analysis.
 
-Use `-geo=false` to turn off the background lookup while still using cached results. Run `go run main.go -geo-batches 2` to check up to two batches without crawling X. QLever receives place strings through a separate client. It has its own rate-limit wait and never receives the X session headers.
-
-
-### Location audit, 29 December 2026
-
-On a snapshot of 4,992 accounts, 2,639 had a stated location. The offline backfill increased country assignments from 1,077 to 1,283 and geographic buckets from 52 to 67, including separately coded territories. It also increased the number of reachable, unfetched accounts with a country from 82 to 123. This was a change in how existing profiles were understood rather than another round of requests to X. Common misses included explicit labels such as Salvador, Brasil and Bogotá, D.C., Colombia, and country names such as Österreich. The audit removed cached country claims from labels such as World and Universe. Bare Georgia, Granada and Jersey stay ambiguous rather than automatically taking a homonymous country or territory.
-
+Use `-geo=false` to turn off the background lookup while still using cached results. `go run main.go -geo-local` applies the offline reference, and `go run main.go -geo-batches 2` checks up to two batches without crawling X. QLever receives place strings through a separate client. It has its own rate-limit wait and never receives the X session headers.
 
 ## Sessions and pacing
 
 Keep HARs private. The crawler reads X session headers into memory and groups captures with the same login together. Each usable session gets a worker. Workers share the queue and claim different jobs, with one request at a time per worker and a ten-second pause after each request by default.
 
-When X returns 429 or signals that the current allowance is exhausted, new requests wait for the later of the retry or reset time X supplies. The fallback is five minutes. The cooldown is shared and saved in SQLite. Requests already in flight can finish. Other failed jobs are deferred for five minutes so the queue can move on. A session rejected with HTTP 401 or 403 waits five minutes before its next attempt. In the first observed cycle, one session saved 50 pages before the five-minute wait. At ten seconds per request, that works out to roughly 225 pages an hour before response time, if that cycle repeats.
+When X returns 429 or signals that the current allowance is exhausted, new requests wait for the later of the retry or reset time X supplies. The fallback is five minutes. The cooldown is shared and saved in SQLite. Requests already in flight can finish. Other failed jobs are deferred for five minutes so the queue can move on. A session rejected with HTTP 401 or 403 waits five minutes before its next attempt. A session that gets about 50 pages between five-minute cooldowns has yielded about 200 saved pages per hour here. It is a planning figure, since the allowance and reset times come from X.
 
 ## Looking at what we have
 

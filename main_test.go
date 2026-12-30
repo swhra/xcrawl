@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -383,5 +385,88 @@ func TestFocusedSearchUsesWholeIndexAndFeedsFrontier(t *testing.T) {
 	}
 	if _, err := pending(db, []string{searchFrom}, 0, 1, true); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("finished scope should have no further jobs: %v", err)
+	}
+}
+
+func TestLocalCountryReference(t *testing.T) {
+	for _, tc := range []struct {
+		raw    string
+		id     int64
+		status string
+	}{
+		{"SALVADOR, BRASIL", 155, "resolved"},
+		{"Bogotá, D.C., Colombia", 739, "resolved"},
+		{"ASUNCION - PARAGUAY", 733, "resolved"},
+		{"Vaduz, Liechtenstein", 347, "resolved"},
+		{"ישראל", 801, "resolved"},
+		{"Botswana 🇧🇼", 963, "resolved"},
+		{"Botswana 🇧🇷", 0, "ambiguous"},
+		{"🇧🇷", 0, "flag_hint"},
+		{"World", 0, "ignored"},
+		{"Universe", 0, "ignored"},
+		{"Madrid - Granada", 0, ""},
+		{"Georgia", 0, ""},
+		{"Jersey", 0, ""},
+		{"20.779897,-103.464494", 0, ""},
+	} {
+		id, status := localCountry(tc.raw)
+		if id != tc.id || status != tc.status {
+			t.Errorf("%q got %d/%s, want %d/%s", tc.raw, id, status, tc.id, tc.status)
+		}
+	}
+}
+
+func TestWorldQueueLeavesRoomForUnresolvedLead(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`
+	 INSERT INTO accounts VALUES ('1','known','','Botswana','',0),('2','lessclear','','A city','',0),('3','noise','','World','',0);
+	 INSERT INTO frontier VALUES ('1','known',0),('2','lessclear',0),('3','noise',0);
+	 INSERT INTO location_countries VALUES ('botswana',963,'resolved',0),('world',NULL,'ignored',0);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	d := dispatcher{assigned: 7}
+	j, _, err := d.claim(db, []string{"UserRepliesTimeline"}, 1, true)
+	if err != nil || j.handle != "lessclear" {
+		t.Fatalf("exploration chose %+v: %v", j, err)
+	}
+	j, _, err = d.claim(db, []string{"UserRepliesTimeline"}, 1, true)
+	if err != nil || j.handle != "known" {
+		t.Fatalf("ordinary choice was %+v: %v", j, err)
+	}
+}
+
+func TestHARAuthorsMergeIntoWorldSeeds(t *testing.T) {
+	db := testDB(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "world.har")
+	capture := `{"log":{"entries":[{"request":{"method":"GET","url":"https://api.x.com/graphql/id/UserByScreenName?variables=%7B%7D"},"response":{"status":200,"content":{"text":"{\"data\":{\"public\":{\"__typename\":\"User\",\"rest_id\":\"23\",\"core\":{\"screen_name\":\"NewPublic\"}},\"protected\":{\"__typename\":\"User\",\"rest_id\":\"24\",\"legacy\":{\"screen_name\":\"Protected\",\"protected\":true}}}}"}}}]}}`
+	if err := os.WriteFile(path, []byte(capture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, handles, err := importHAR(context.Background(), db, path, make(map[string]map[string]template))
+	if err != nil || len(handles) != 1 || handles[0] != "newpublic" {
+		t.Fatalf("captured handles: %v, error: %v", handles, err)
+	}
+	seeds := filepath.Join(dir, worldSeedFile)
+	if err := os.WriteFile(seeds, []byte("existing\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := appendSeedFile(seeds, handles); err != nil || n != 1 {
+		t.Fatalf("first append: %d %v", n, err)
+	}
+	if n, err := appendSeedFile(seeds, []string{"NEWPUBLIC", "Existing"}); err != nil || n != 0 {
+		t.Fatalf("second append: %d %v", n, err)
+	}
+	data, err := os.ReadFile(seeds)
+	if err != nil || string(data) != "existing\nnewpublic\n" {
+		t.Fatalf("roster: %q %v", data, err)
+	}
+	if err := enqueueHARSeeds(db, handles, 1); err != nil {
+		t.Fatal(err)
+	}
+	var depth int
+	if err := db.QueryRow("SELECT depth FROM frontier WHERE account_key='23'").Scan(&depth); err != nil || depth != 0 {
+		t.Fatalf("queued account depth: %d %v", depth, err)
 	}
 }

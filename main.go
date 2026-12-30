@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,11 +17,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -131,6 +134,11 @@ type writer interface {
 	Exec(string, ...any) (sql.Result, error)
 }
 
+type harProfiles struct {
+	*sql.Tx
+	ids map[string]bool
+}
+
 func account(tx writer, m object) (string, error) {
 	id := first(at(m, "rest_id"), at(m, "id_str"), at(m, "id"))
 	if !idPattern.MatchString(id) {
@@ -145,6 +153,9 @@ func account(tx writer, m object) (string, error) {
 	 handle=coalesce(nullif(excluded.handle,''),handle), name=coalesce(nullif(excluded.name,''),name),
 	 location=coalesce(nullif(excluded.location,''),location), bio=coalesce(nullif(excluded.bio,''),bio),
 	 protected=max(excluded.protected,protected)`, id, handle, name, loc, bio, protected)
+	if captured, ok := tx.(*harProfiles); ok && err == nil && !protected && handlePattern.MatchString(handle) {
+		captured.ids[id] = true
+	}
 	return id, err
 }
 
@@ -226,8 +237,13 @@ func walk(v any, visit func(object) error) error {
 
 func isFollow(op string) bool { return op == "Following" || op == "Follows" || op == "Followers" }
 func known(op string) bool {
-	return isFollow(op) || op == "UserRepliesTimeline" || op == "SearchByRawQuery" ||
-		op == "TweetResultByRestId" || op == "TweetDetail"
+	switch op {
+	case "UserRepliesTimeline", "UserTweets", "UserTweetsAndReplies", "UserMedia",
+		"UserRepostsTimeline", "UserByScreenName", "UserByRestId", "SearchByRawQuery",
+		"TweetResultByRestId", "TweetDetail":
+		return true
+	}
+	return isFollow(op)
 }
 
 func page(tx writer, data object, op, owner, source string) (string, bool, error) {
@@ -360,14 +376,18 @@ func eachHAR(path string, f func(entry) error) error {
 	return errors.New("missing HAR log")
 }
 
-func importHAR(db *sql.DB, path string, sessions map[string]map[string]template) (map[string]int, error) {
+func importHAR(ctx context.Context, db *sql.DB, path string, sessions map[string]map[string]template) (map[string]int, []string, error) {
 	stats := make(map[string]int)
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback()
+	profiles := &harProfiles{Tx: tx, ids: make(map[string]bool)}
 	err = eachHAR(path, func(e entry) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		u, err := url.Parse(e.Request.URL)
 		if err != nil || u.Scheme != "https" || u.User != nil ||
 			(u.Host != "api.x.com" && u.Host != "x.com" && u.Host != "twitter.com" && u.Host != "api.twitter.com") ||
@@ -414,13 +434,26 @@ func importHAR(db *sql.DB, path string, sessions map[string]map[string]template)
 		if isFollow(op) && !idPattern.MatchString(owner) {
 			owner = first(at(body, "data", "user_result_by_screen_name", "result", "rest_id"), at(body, "data", "user", "result", "rest_id"))
 		}
-		_, _, err = page(tx, obj(body["data"]), op, owner, "har:"+op)
+		_, _, err = page(profiles, obj(body["data"]), op, owner, "har:"+op)
 		return err
 	})
 	if err != nil {
-		return stats, err
+		return stats, nil, err
 	}
-	return stats, tx.Commit()
+	// Read final profile state. A protected result elsewhere in the same capture
+	// must not enter the public roster.
+	var handles []string
+	for id := range profiles.ids {
+		var handle string
+		var protected bool
+		if err := tx.QueryRow("SELECT handle,protected FROM accounts WHERE id=?", id).Scan(&handle, &protected); err != nil {
+			return stats, nil, err
+		}
+		if !protected && handlePattern.MatchString(handle) {
+			handles = append(handles, strings.ToLower(handle))
+		}
+	}
+	return stats, handles, tx.Commit()
 }
 
 func importJSON(db *sql.DB, path string) error {
@@ -479,9 +512,10 @@ func readSeeds(db *sql.DB, path string) error {
 }
 
 func expand(db writer, maxDepth int) error {
-	if _, err := db.Exec(`INSERT OR IGNORE INTO frontier
+	if _, err := db.Exec(`INSERT INTO frontier
 	 SELECT coalesce(a.id,'@'||s.handle),s.handle,0 FROM seeds s LEFT JOIN accounts a ON a.handle=s.handle
-	 WHERE coalesce(a.protected,0)=0 AND (a.id IS NULL OR (SELECT count(*) FROM accounts WHERE handle=s.handle)=1)`); err != nil {
+	 WHERE coalesce(a.protected,0)=0 AND (a.id IS NULL OR (SELECT count(*) FROM accounts WHERE handle=s.handle)=1)
+	 ON CONFLICT(account_key) DO UPDATE SET depth=0 WHERE depth>0`); err != nil {
 		return err
 	}
 	if _, err := db.Exec(`INSERT INTO frontier
@@ -540,13 +574,17 @@ type job struct {
 }
 
 func pending(db *sql.DB, operations []string, depth, pages int, world bool) (job, error) {
+	return pendingExploring(db, operations, depth, pages, world, false)
+}
+
+func pendingExploring(db *sql.DB, operations []string, depth, pages int, world, explore bool) (job, error) {
 	var j job
 	marks := strings.TrimSuffix(strings.Repeat("?,", len(operations)), ",")
-	args := []any{depth, pages, world}
+	args := []any{depth, pages, world, explore}
 	for _, op := range operations {
 		args = append(args, op)
 	}
-	err := db.QueryRow(`WITH limits AS (SELECT ? AS depth, ? AS pages, ? AS world),
+	err := db.QueryRow(`WITH limits AS (SELECT ? AS depth, ? AS pages, ? AS world, ? AS explore),
 	 options(operation) AS (SELECT DISTINCT value FROM json_each(json_array(`+marks+`))),
 	 sampled AS MATERIALIZED (
 	  SELECT DISTINCT j.account_key,lower(trim(a.location)) AS raw,g.country_qid
@@ -573,7 +611,9 @@ func pending(db *sql.DB, operations []string, depth, pages int, world bool) (job
 	  AND coalesce(a.protected,0)=0
 	  AND (f.account_key NOT LIKE '@%' OR NOT EXISTS (SELECT 1 FROM accounts x WHERE x.handle=f.handle))
 	  AND (o.operation NOT IN ('Following','Followers','Follows') OR a.id IS NOT NULL)
-	 ORDER BY CASE WHEN (SELECT world FROM limits) THEN coalesce(trim(a.location),'')='' END,
+	 ORDER BY CASE WHEN (SELECT world AND explore FROM limits) AND NOT EXISTS (SELECT 1 FROM place_scope)
+		  THEN CASE WHEN trim(a.location)<>'' AND g.country_qid IS NULL AND coalesce(g.status,'')<>'ignored' THEN 0 ELSE 1 END END,
+	 CASE WHEN (SELECT world FROM limits) THEN coalesce(trim(a.location),'')='' END,
 	 CASE WHEN (SELECT world FROM limits) THEN g.country_qid IS NULL END,
 	 CASE WHEN g.country_qid IS NOT NULL THEN coalesce(co.n,0) END,
 	 CASE WHEN (SELECT world FROM limits) THEN coalesce(c.n,0) END,
@@ -687,6 +727,7 @@ type dispatcher struct {
 	mu        sync.Mutex
 	depth     int
 	autoDepth bool
+	assigned  int
 }
 
 func (d *dispatcher) claim(db *sql.DB, ops []string, pages int, world bool) (job, time.Time, error) {
@@ -699,7 +740,8 @@ func (d *dispatcher) claim(db *sql.DB, ops []string, pages int, world bool) (job
 	if wait := time.Unix(until, 0); wait.After(time.Now()) {
 		return job{}, wait, nil
 	}
-	j, err := pending(db, ops, d.depth, pages, world)
+	explore := (d.assigned+1)%8 == 0
+	j, err := pendingExploring(db, ops, d.depth, pages, world, explore)
 	for d.autoDepth && errors.Is(err, sql.ErrNoRows) {
 		var active, deepest int
 		if e := db.QueryRow("SELECT (SELECT count(*) FROM claims), coalesce(max(depth),0) FROM frontier").Scan(&active, &deepest); e != nil {
@@ -719,7 +761,7 @@ func (d *dispatcher) claim(db *sql.DB, ops []string, pages int, world bool) (job
 		}
 		d.depth++
 		fmt.Fprintln(os.Stderr, "Expanding to depth", d.depth)
-		j, err = pending(db, ops, d.depth, pages, world)
+		j, err = pendingExploring(db, ops, d.depth, pages, world, explore)
 	}
 	if err != nil {
 		return job{}, time.Time{}, err
@@ -728,6 +770,7 @@ func (d *dispatcher) claim(db *sql.DB, ops []string, pages int, world bool) (job
 	if _, err := db.Exec("INSERT INTO claims VALUES(?,?)", j.key, j.operation); err != nil {
 		return job{}, time.Time{}, err
 	}
+	d.assigned++
 	return j, time.Time{}, nil
 }
 
@@ -929,13 +972,14 @@ func mainErr() error {
 	flag.Var(&steers, "steer", "JSON priority rules (repeatable)")
 	world := flag.Bool("world", true, "Favour locations with fewer crawled accounts")
 	geo := flag.Bool("geo", true, "Resolve public profile locations via QLever during a live world crawl")
-	geoBatches := flag.Int("geo-batches", 0, "Resolve this many batches before crawling or exiting")
+	geoBatches := flag.Int("geo-batches", 0, "Resolve this many QLever batches before crawling or exiting")
+	localGeo := flag.Bool("geo-local", false, "Apply the offline country reference and exit unless -live is set")
 	noSteer := flag.Bool("no-steer", false, "Ignore profile rules")
 	flag.Var(&hars, "har", "Explicit HAR instead of the data directory (repeatable)")
 	data := flag.String("data", "", "Directory of HAR files (defaults to ~/data)")
 	flag.Var(&exports, "json", "Earlier tweet or profile JSON export to import (repeatable)")
 	dbPath := flag.String("db", "world.sqlite", "SQLite database")
-	seeds := flag.String("seeds", "world-seeds.txt", "Candidate seed handles, one per line")
+	seeds := flag.String("seeds", worldSeedFile, "Candidate seed handles, one per line")
 	live := flag.Bool("live", false, "Send requests using the supplied HAR session")
 	country := flag.String("country", "", "Search recent posts from indexed accounts in this Wikidata country Q-ID")
 	area := flag.String("area", "", "Search recent posts from indexed accounts whose profile location contains this text")
@@ -962,6 +1006,7 @@ func mainErr() error {
 			*pages = 1
 		}
 	}
+	watchDir := ""
 	if len(hars) == 0 {
 		if *data == "" {
 			home, err := os.UserHomeDir()
@@ -970,16 +1015,14 @@ func mainErr() error {
 			}
 			*data = filepath.Join(home, "data")
 		}
-		entries, err := os.ReadDir(*data)
+		watchDir = *data
+		var err error
+		hars, err = findHARs(watchDir)
 		if err != nil {
 			return err
 		}
-		for _, e := range entries {
-			if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".har") {
-				hars = append(hars, filepath.Join(*data, e.Name()))
-			}
-		}
 	}
+
 	if flag.NFlag() == 0 {
 		fmt.Fprintln(os.Stderr, "Offline import. Use -live to send requests to X.")
 	}
@@ -1020,8 +1063,8 @@ func mainErr() error {
 	if _, err := db.Exec(`
 	 CREATE TABLE IF NOT EXISTS resolver_version (version INTEGER PRIMARY KEY);
 	 UPDATE location_countries SET checked=0 WHERE country_qid IS NULL
-	  AND NOT EXISTS (SELECT 1 FROM resolver_version WHERE version=2);
-	 INSERT OR IGNORE INTO resolver_version VALUES (2);`); err != nil {
+	  AND NOT EXISTS (SELECT 1 FROM resolver_version WHERE version=3);
+	 INSERT OR IGNORE INTO resolver_version VALUES (3);`); err != nil {
 		return err
 	}
 
@@ -1038,13 +1081,27 @@ func mainErr() error {
 			return err
 		}
 	}
+	seenHARs := make(map[string]harStamp)
+	var discovered []string
 	for _, path := range hars {
-		stats, err := importHAR(db, path, sessions)
+		stamp, err := stampHAR(path)
 		if err != nil {
 			return err
 		}
+		stats, handles, err := importHAR(context.Background(), db, path, sessions)
+		if err != nil {
+			return err
+		}
+		seenHARs[path] = stamp
+		discovered = append(discovered, handles...)
 		fmt.Fprintln(os.Stderr, filepath.Base(path), stats)
 	}
+	if n, err := mergeWorldSeeds(discovered); err != nil {
+		return err
+	} else if n > 0 {
+		fmt.Fprintln(os.Stderr, "New world seeds:", n)
+	}
+
 	if *seeds != "" {
 		if err := readSeeds(db, *seeds); err != nil {
 			return err
@@ -1057,6 +1114,14 @@ func mainErr() error {
 	if err := expand(db, initialDepth); err != nil {
 		return err
 	}
+	if *localGeo {
+		count, err := localGeocode(context.Background(), db)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stderr, "Local location updates:", count)
+	}
+
 	geoClient := &http.Client{Timeout: 15 * time.Second}
 	if *geoBatches > 0 {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -1119,12 +1184,25 @@ func mainErr() error {
 		fmt.Fprintf(os.Stderr, "Sessions: %d\n", len(sessions))
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
+		if watchDir != "" {
+			watchCtx, cancel := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				watchHARs(watchCtx, db, watchDir, seenHARs, filepath.Clean(*seeds) == worldSeedFile, initialDepth)
+			}()
+			defer func() { cancel(); <-done }()
+		}
+
 		if *world && *geo {
 			ctx, cancel := context.WithCancel(ctx)
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
 				for {
+					if _, err := localGeocode(ctx, db); err != nil && ctx.Err() == nil {
+						fmt.Fprintln(os.Stderr, "Local location lookup:", err)
+					}
 					wait := time.Minute
 					if _, err := geocodeBatch(ctx, db, geoClient, qleverWikidata); err != nil && ctx.Err() == nil {
 						fmt.Fprintln(os.Stderr, "Location lookup:", err)
@@ -1255,7 +1333,7 @@ var locationAliases = map[string]string{
 var usPostalCodes = strings.Split("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY", " ")
 
 func placeParts(raw string) []string {
-	parts := strings.Split(raw, ",")
+	parts := strings.Split(locationSeparators.Replace(raw), ",")
 	if len(parts) > 3 {
 		return nil
 	}
@@ -1287,7 +1365,7 @@ func pickPlace(parts []string, matches map[string][]place) (place, string) {
 		return place{}, "ignored"
 	}
 	if len(parts) == 1 {
-		if strings.EqualFold(parts[0], "Georgia") {
+		if ambiguousCountryName(parts[0]) {
 			return place{}, "ambiguous"
 		}
 		if country, status := exactCountry(matches[parts[0]]); status != "" {
@@ -1304,7 +1382,7 @@ func pickPlace(parts []string, matches map[string][]place) (place, string) {
 				agrees = candidate.country == "Q30" || (qualifier == "state:CA" && candidate.country == "Q16")
 			}
 			hints := matches[qualifier]
-			if country, status := exactCountry(hints); status == "resolved" && !strings.EqualFold(qualifier, "Georgia") {
+			if country, status := exactCountry(hints); status == "resolved" && !ambiguousCountryName(qualifier) {
 				hints = []place{country}
 			}
 			for _, hint := range hints {
@@ -1379,6 +1457,9 @@ func lookupPlaces(ctx context.Context, client *http.Client, endpoint string, nam
 		}
 		for _, lang := range []string{"en", "es", "fr", "pt", "de", "it", "pl", "tr", "ru", "uk", "ar", "hi", "bn", "ja", "ko", "zh", "id"} {
 			fmt.Fprintf(&values, "(%s %s@%s)\n", strconv.Quote(name), strconv.Quote(name), lang)
+			if titled := titleLocation(name); titled != name {
+				fmt.Fprintf(&values, "(%s %s@%s)\n", strconv.Quote(name), strconv.Quote(titled), lang)
+			}
 		}
 	}
 	query := `PREFIX wd: <http://www.wikidata.org/entity/>
@@ -1446,9 +1527,11 @@ func geocodeBatch(ctx context.Context, db *sql.DB, client *http.Client, endpoint
 	 FROM accounts a
 	 LEFT JOIN location_countries g ON g.location=lower(trim(a.location))
 	 WHERE a.protected=0 AND trim(a.location)<>'' AND
-	  (g.location IS NULL OR (g.status<>'resolved' AND g.checked<unixepoch()-2592000))
+	  (g.location IS NULL OR (g.status IN ('unresolved','ambiguous') AND g.checked<unixepoch()-2592000))
 	 GROUP BY lower(trim(a.location))
-	 ORDER BY count(*) DESC,lower(trim(a.location)) LIMIT 32`)
+	 ORDER BY max(EXISTS (SELECT 1 FROM frontier f WHERE f.account_key=a.id
+	  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.account_key=a.id AND j.pages>0))) DESC,
+	  count(*) DESC,lower(trim(a.location)) LIMIT 32`)
 	if err != nil {
 		return 0, err
 	}
@@ -1532,4 +1615,331 @@ func setPlaceScope(db *sql.DB, country, area string) error {
 	}
 	_, err := db.Exec("INSERT INTO place_scope VALUES (?,?)", countryID, strings.ToLower(strings.TrimSpace(area)))
 	return err
+}
+
+//go:embed country-reference.tsv
+var countryReference string
+
+var referenceNames, referenceCodes = loadCountryReference(countryReference)
+
+func loadCountryReference(data string) (map[string]int64, map[string]int64) {
+	names, codes := make(map[string]int64), make(map[string]int64)
+	for _, line := range strings.Split(data, "\n") {
+		row := strings.Split(line, "\t")
+		if len(row) < 3 {
+			continue
+		}
+		id, err := strconv.ParseInt(strings.TrimPrefix(row[1], "Q"), 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		codes[row[0]] = id
+		for _, name := range row[2:] {
+			key := strings.ToLower(strings.Join(strings.Fields(name), " "))
+			if key == "" {
+				continue
+			}
+			if previous, ok := names[key]; ok && previous != id {
+				names[key] = 0
+			} else {
+				names[key] = id
+			}
+		}
+	}
+	return names, codes
+}
+
+var locationSeparators = strings.NewReplacer(" - ", ",", " – ", ",", " — ", ",", "- ", ",", "，", ",", "،", ",", "·", ",", "•", ",")
+var countryFlag = regexp.MustCompile("[\\x{1F1E6}-\\x{1F1FF}]{2}")
+var nonPlaces = strings.Fields("africa america asia congo earth europe everywhere global home internet jupiter korea nowhere somewhere tierra universe world worldwide")
+var localAliases = map[string]int64{
+	"us": 30, "u.s.": 30, "usa": 30, "u.s.a.": 30, "uk": 145, "u.k.": 145,
+	"england": 145, "scotland": 145, "wales": 145, "united kingdom": 145,
+	"uae": 878, "u.a.e.": 878, "brasil": 155, "norge": 20, "österreich": 40,
+	"日本": 17, "ישראל": 801, "kingdom of saudi arabia": 851, "hashemite kingdom of jordan": 810, "المملكة الأردنية الهاشمية": 810,
+	"東京": 17, "nairobi kenya": 114, "ciudad autónoma de buenos aire": 414, "ciudad autónoma de buenos aires": 414,
+}
+
+func titleLocation(s string) string {
+	words := strings.Fields(strings.ToLower(s))
+	for i, word := range words {
+		runes := []rune(word)
+		runes[0] = unicode.ToTitle(runes[0])
+		words[i] = string(runes)
+	}
+	return strings.Join(words, " ")
+}
+
+func ambiguousCountryName(name string) bool {
+	switch strings.ToLower(name) {
+	case "georgia", "granada", "jersey":
+		return true
+	}
+	return false
+}
+
+func countryName(raw string) int64 {
+	key := strings.ToLower(strings.Join(strings.Fields(raw), " "))
+	if ambiguousCountryName(key) || slices.Contains(nonPlaces, key) {
+		return 0
+	}
+	if id := localAliases[key]; id != 0 {
+		return id
+	}
+	return referenceNames[key]
+}
+
+func localCountry(raw string) (int64, string) {
+	var flags []int64
+	raw = strings.Trim(strings.TrimSpace(raw), "©® ")
+	text := countryFlag.ReplaceAllStringFunc(raw, func(flag string) string {
+		var code strings.Builder
+		for _, r := range flag {
+			code.WriteRune('A' + r - 0x1f1e6)
+		}
+		if id := referenceCodes[code.String()]; id != 0 {
+			flags = append(flags, id)
+		}
+		return " "
+	})
+	text = strings.TrimSpace(text)
+	key := strings.ToLower(strings.Join(strings.Fields(text), " "))
+	switch key {
+	case "planet earth", "city of angels", "the internet", "north america", "south america", "milky way", "gotham city", "places", "decimal":
+		return 0, "ignored"
+	}
+	if slices.Contains(nonPlaces, key) {
+		return 0, "ignored"
+	}
+	if key == "" && len(flags) > 0 {
+		// A flag can express identity or solidarity rather than where someone is based.
+		return 0, "flag_hint"
+	}
+	id := countryName(text)
+	parts := strings.Split(locationSeparators.Replace(text), ",")
+	if id == 0 && len(parts) > 1 && len(parts) <= 4 {
+		// A country named explicitly at the end counts even when the city spelling
+		// is absent from Wikidata. Require a place-like prefix and no conflicting country.
+		if last := strings.TrimSpace(parts[len(parts)-1]); placeText.MatchString(last) {
+			id = countryName(last)
+			if id != 0 {
+				for _, part := range parts[:len(parts)-1] {
+					part = strings.TrimSpace(part)
+					if !placeText.MatchString(part) || len(part) > 64 || slices.Contains(nonPlaces, strings.ToLower(part)) {
+						return 0, ""
+					}
+					if other := countryName(part); other != 0 && other != id {
+						return 0, "ambiguous"
+					}
+				}
+			}
+		}
+	}
+	if id == 0 {
+		return 0, ""
+	}
+	for _, flag := range flags {
+		if flag != id {
+			return 0, "ambiguous"
+		}
+	}
+	return id, "resolved"
+}
+
+func localGeocode(ctx context.Context, db *sql.DB) (int, error) {
+	rows, err := db.QueryContext(ctx, `
+	 SELECT lower(trim(a.location)),min(trim(a.location)),g.country_qid,coalesce(g.status,'')
+	 FROM accounts a LEFT JOIN location_countries g ON g.location=lower(trim(a.location))
+	 WHERE a.protected=0 AND trim(a.location)<>''
+	 GROUP BY lower(trim(a.location))`)
+	if err != nil {
+		return 0, err
+	}
+	type change struct {
+		key, status string
+		id          int64
+	}
+	var changes []change
+	for rows.Next() {
+		var key, raw, status string
+		var previous sql.NullInt64
+		if err := rows.Scan(&key, &raw, &previous, &status); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		id, next := localCountry(raw)
+		if next == "" || (status == next && previous.Int64 == id) {
+			continue
+		}
+		changes = append(changes, change{key, next, id})
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || len(changes) == 0 {
+		return 0, err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	for _, c := range changes {
+		var qid any
+		if c.id != 0 {
+			qid = c.id
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO location_countries VALUES(?,?,?,unixepoch())`, c.key, qid, c.status); err != nil {
+			return 0, err
+		}
+	}
+	return len(changes), tx.Commit()
+}
+
+const worldSeedFile = "world-seeds.txt"
+
+func findHARs(dir string) (paths []string, err error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".har") {
+			paths = append(paths, filepath.Join(dir, e.Name()))
+		}
+	}
+	return paths, nil
+}
+
+type harStamp struct {
+	size     int64
+	modified time.Time
+}
+
+func stampHAR(path string) (harStamp, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return harStamp{}, err
+	}
+	return harStamp{st.Size(), st.ModTime()}, nil
+}
+
+func mergeWorldSeeds(handles []string) (int, error) {
+	if len(handles) == 0 {
+		return 0, nil
+	}
+	lock, err := os.OpenFile(worldSeedFile+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return 0, err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return 0, err
+	}
+	return appendSeedFile(worldSeedFile, handles)
+}
+
+func appendSeedFile(path string, handles []string) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
+	seen := make(map[string]bool)
+	for _, handle := range strings.Fields(string(data)) {
+		seen[strings.ToLower(strings.TrimPrefix(handle, "@"))] = true
+	}
+	var added []string
+	for _, handle := range handles {
+		handle = strings.ToLower(handle)
+		if !seen[handle] && handlePattern.MatchString(handle) {
+			seen[handle] = true
+			added = append(added, handle)
+		}
+	}
+	if len(added) == 0 {
+		return 0, nil
+	}
+	sort.Strings(added)
+	f, err := os.CreateTemp(filepath.Dir(path), ".world-seeds-*")
+	if err != nil {
+		return 0, err
+	}
+	defer os.Remove(f.Name())
+	mode := os.FileMode(0644)
+	if st, err := os.Stat(path); err == nil {
+		mode = st.Mode().Perm()
+	}
+	if err := f.Chmod(mode); err != nil {
+		f.Close()
+		return 0, err
+	}
+	prefix := strings.TrimRight(string(data), "\r\n")
+	if prefix != "" {
+		prefix += "\n"
+	}
+	if _, err := fmt.Fprintln(f, prefix+strings.Join(added, "\n")); err != nil {
+		f.Close()
+		return 0, err
+	}
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return 0, err
+	}
+	return len(added), nil
+}
+
+func enqueueHARSeeds(db *sql.DB, handles []string, depth int) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, handle := range handles {
+		if _, err := tx.Exec("INSERT OR IGNORE INTO seeds VALUES(?)", handle); err != nil {
+			return err
+		}
+	}
+	var deepest int
+	if err := tx.QueryRow("SELECT coalesce(max(depth),0) FROM frontier").Scan(&deepest); err != nil {
+		return err
+	}
+	if err := expand(tx, max(depth, deepest)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func watchHARs(ctx context.Context, db *sql.DB, dir string, seen map[string]harStamp, useWorldSeeds bool, depth int) {
+	for pause(ctx, 30*time.Second) == nil {
+		paths, err := findHARs(dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "HAR directory:", err)
+			continue
+		}
+		for _, path := range paths {
+			if ctx.Err() != nil {
+				return
+			}
+			stamp, err := stampHAR(path)
+			if err != nil || stamp == seen[path] {
+				continue
+			}
+			stats, handles, err := importHAR(ctx, db, path, make(map[string]map[string]template))
+			if err == nil {
+				var added int
+				added, err = mergeWorldSeeds(handles)
+				if err == nil && useWorldSeeds && len(handles) > 0 {
+					err = enqueueHARSeeds(db, handles, depth)
+				}
+				if err == nil {
+					seen[path] = stamp
+					fmt.Fprintln(os.Stderr, filepath.Base(path), stats, "new world seeds:", added)
+				}
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, filepath.Base(path), "HAR import will retry:", err)
+			}
+		}
+	}
 }
