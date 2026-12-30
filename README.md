@@ -1,10 +1,10 @@
 # xcrawl
 
-*πολλῶν δ᾽ ἀνθρώπων ἴδεν ἄστεα καὶ νόον ἔγνω.*
-
-*Of many men he saw their cities and came to know their minds.*
-
-Homer, *Odyssey*, I.3
+> *πολλῶν δ᾽ ἀνθρώπων ἴδεν ἄστεα καὶ νόον ἔγνω.*
+>
+> *Of many men he saw their cities and came to know their minds.*
+>
+> – Homer, *Odyssey*, I.3
 
 ## Purpose
 
