@@ -15,7 +15,8 @@ with sqlite3.connect(args.database.resolve().as_uri() + "?mode=ro", uri=True) as
         SELECT a.id, a.handle, a.name, a.location, a.bio, a.protected,
                c.country_qid, c.status AS country_lookup_status
         FROM accounts a
-        LEFT JOIN location_countries c ON c.location = lower(trim(a.location))
+        LEFT JOIN location_countries c ON c.location = CASE WHEN trim(a.location) COLLATE BINARY = 'Caba'
+                               THEN 'Caba' ELSE lower(trim(a.location)) END
         ORDER BY a.handle, a.id
     """)
     writer = csv.writer(sys.stdout)

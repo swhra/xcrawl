@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -224,7 +225,7 @@ func TestSessionsClaimDifferentJobs(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, db, sessions, false, true, 0, 1, time.Second) }()
+	go func() { done <- run(ctx, db, sessions, false, true, 0, 1, time.Second, 0, 0, false) }()
 	seen := map[string]bool{}
 	for range 2 {
 		select {
@@ -405,6 +406,33 @@ func TestLocalCountryReference(t *testing.T) {
 		{"World", 0, "ignored"},
 		{"Universe", 0, "ignored"},
 		{"Madrid - Granada", 0, ""},
+		{"KSA", 851, "resolved"},
+		{"Riyadh, Ksa", 851, "resolved"},
+		{"here", 0, "ignored"},
+		{"CABA", 414, "resolved"},
+		{"caba", 414, "resolved"},
+		{"Caba", 0, "ambiguous"},
+		{"CABA 🇵🇭", 0, "ambiguous"},
+		{"RJ", 0, "ambiguous"},
+		{"Rio de Janeiro, Brasil", 155, "resolved"},
+		{"The Netherlands", 55, "resolved"},
+		{"Moon", 0, "ignored"},
+		{"BANGKOK", 869, "resolved"},
+		{"Riyadh", 851, "resolved"},
+		{"London", 145, "resolved"},
+		{"Madrid", 29, "resolved"},
+		{"New York", 30, "resolved"},
+		{"PARIS", 142, "resolved"},
+		{"Toronto", 16, "resolved"},
+		{"London, Ontario, Canada", 16, "resolved"},
+		{"Paris, Texas, USA", 30, "resolved"},
+		{"Niger, Nigeria", 1033, "resolved"},
+		{"Puerto Rico, USA", 1183, "resolved"},
+		{"Lagos, Portugal", 45, "resolved"},
+		{"Lagos 🇵🇹", 0, "ambiguous"},
+		{"MARS", 0, "ignored"},
+		{"CABA, Argentina", 414, "resolved"},
+		{"Caba, La Union, Philippines", 928, "resolved"},
 		{"Georgia", 0, ""},
 		{"Jersey", 0, ""},
 		{"20.779897,-103.464494", 0, ""},
@@ -468,5 +496,253 @@ func TestHARAuthorsMergeIntoWorldSeeds(t *testing.T) {
 	var depth int
 	if err := db.QueryRow("SELECT depth FROM frontier WHERE account_key='23'").Scan(&depth); err != nil || depth != 0 {
 		t.Fatalf("queued account depth: %d %v", depth, err)
+	}
+}
+
+func TestRecurringSeedSearchAlternatesWithGraphJobs(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`INSERT INTO accounts VALUES ('1','lead','','','',0);
+	 INSERT INTO frontier VALUES ('1','lead',0)`); err != nil {
+		t.Fatal(err)
+	}
+	d := dispatcher{seedEvery: 2}
+	ops := []string{"UserRepliesTimeline", "Following", seedSearch}
+	for _, want := range ops {
+		got, wait, err := d.claim(db, ops, 1, true)
+		if err != nil || !wait.IsZero() || got.operation != want {
+			t.Fatalf("got %+v %v %v, want %s", got, wait, err, want)
+		}
+	}
+}
+
+func TestSeedSearchKeepsPostsAndQueuesAuthors(t *testing.T) {
+	db := testDB(t)
+	roster := filepath.Join(t.TempDir(), worldSeedFile)
+	u, _ := url.Parse("https://api.x.com/graphql/test/SearchByRawQuery")
+	req, err := request(context.Background(), template{u: u, vars: object{"cursor": "old", "rawQuery": "old"}}, job{operation: seedSearch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vars object
+	if err := decode(strings.NewReader(req.URL.Query().Get("variables")), &vars); err != nil {
+		t.Fatal(err)
+	}
+	if at(vars, "rawQuery") != "-filter:retweets" || at(vars, "product") != "Latest" || at(vars, "cursor") != "" {
+		t.Fatalf("incorrect live seed search: %v", vars)
+	}
+	var data object
+	payload := `{"timeline":{"instructions":[{"entries":[{"content":{"__typename":"Tweet","rest_id":"101","details":{"full_text":"new post"},"core":{"user_results":{"result":{"__typename":"User","rest_id":"42","core":{"screen_name":"newauthor"}}}}}}]}]}}`
+	if err := decode(strings.NewReader(payload), &data); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{1, 0} {
+		n, err := saveSeedSearch(db, data, 1, true, roster)
+		if err != nil || n != want {
+			t.Fatalf("new seeds: %d %v, want %d", n, err, want)
+		}
+	}
+	var pages, n, jobs int
+	err = db.QueryRow(`SELECT (SELECT pages FROM seed_search), 
+	  (SELECT count(*) FROM frontier f JOIN tweets t ON t.author_id=f.account_key WHERE f.handle='newauthor'),
+	  (SELECT count(*) FROM jobs)`).Scan(&pages, &n, &jobs)
+	if err != nil || pages != 2 || n != 1 || jobs != 0 {
+		t.Fatalf("saved pages, linked accounts, account jobs: %d %d %d %v", pages, n, jobs, err)
+	}
+}
+
+func TestGraphQLErrorsKeepPartialRecordsWithoutCompletingPage(t *testing.T) {
+	db := testDB(t)
+	server := &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+		body := `{"errors":[{"message":"Temporary internal service error","extensions":{"code":"SERVER_ERROR"}}],"data":{"result":{"__typename":"User","rest_id":"42","core":{"screen_name":"cacheduser"}}}}`
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	j := job{key: "42", handle: "cacheduser", operation: "UserRepliesTimeline"}
+	u, _ := url.Parse("https://api.x.com/graphql/test/UserRepliesTimeline")
+	err := (&dispatcher{}).fetch(context.Background(), db, server, template{u: u}, j, 1)
+	if err == nil || !strings.Contains(err.Error(), "SERVER_ERROR: service error") {
+		t.Fatalf("missing safe GraphQL diagnostics: %v", err)
+	}
+	var cached, jobs int
+	err = db.QueryRow(`SELECT (SELECT count(*) FROM accounts WHERE id='42'),(SELECT count(*) FROM jobs)`).Scan(&cached, &jobs)
+	if err != nil || cached != 1 || jobs != 0 {
+		t.Fatalf("partial account and job state: %d %d %v", cached, jobs, err)
+	}
+}
+
+func TestGraphQLRateLimitUsesSharedCooldown(t *testing.T) {
+	db := testDB(t)
+	server := &http.Client{Transport: transportFunc(func(req *http.Request) (*http.Response, error) {
+		body := `{"errors":[{"extensions":{"code":88}}]}`
+		return &http.Response{StatusCode: 200, Header: http.Header{"Retry-After": {"60"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	u, _ := url.Parse("https://api.x.com/graphql/test/UserRepliesTimeline")
+	if err := (&dispatcher{}).fetch(context.Background(), db, server, template{u: u}, job{handle: "test", operation: "UserRepliesTimeline"}, 1); err != nil {
+		t.Fatal(err)
+	}
+	var until int64
+	if err := db.QueryRow("SELECT until_unix FROM cooldown").Scan(&until); err != nil || until < time.Now().Add(55*time.Second).Unix() {
+		t.Fatalf("missing shared cooldown: %d %v", until, err)
+	}
+}
+
+func TestCapturedFollowQueriesKeepDirectionsAndNullCursor(t *testing.T) {
+	db := testDB(t)
+	dir := t.TempDir()
+	var entries []entry
+	for _, name := range []string{"followingQuery", "followersQuery", "verifiedFollowersQuery"} {
+		var e entry
+		e.Request.Method = "GET"
+		u := url.URL{Scheme: "https", Host: "api.x.com", Path: "/graphql/id/" + name}
+		q := u.Query()
+		q.Set("variables", `{"screenName":"owner","cursor":null,"count":20}`)
+		u.RawQuery = q.Encode()
+		e.Request.URL = u.String()
+		e.Request.Headers = []header{{"Authorization", "test"}, {"Cookie", "auth_token=test"}, {"X-Csrf-Token", "test"}}
+		e.Response.Status = 200
+		e.Response.Content.Text = `{"data":{"user_result_by_screen_name":{"result":{"__typename":"User","id":"VXNlcjox","following_timeline":{"timeline":{"instructions":[{"entries":[{"content":{"itemContent":{"__typename":"TimelineUser","user_results":{"rest_id":"2","result":{"__typename":"User","rest_id":"2","core":{"screen_name":"member"}}}}}}]}]}}}}}}`
+		entries = append(entries, e)
+	}
+	raw, err := json.Marshal(object{"log": object{"entries": entries}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "follows.har")
+	if err := os.WriteFile(file, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sessions := make(map[string]map[string]template)
+	if _, _, err := importHAR(context.Background(), db, file, sessions); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM follow_edges WHERE (follower_id='1' AND followed_id='2') OR (follower_id='2' AND followed_id='1')`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("expected both directed relationships, got %d: %v", n, err)
+	}
+	for _, ops := range sessions {
+		for _, op := range []string{"Following", "Followers"} {
+			req, err := request(context.Background(), ops[op], job{key: "1", handle: "owner", operation: op})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var vars object
+			if err := decode(strings.NewReader(req.URL.Query().Get("variables")), &vars); err != nil {
+				t.Fatal(err)
+			}
+			if cursor, exists := vars["cursor"]; !exists || cursor != nil {
+				t.Fatalf("first cursor must be null: %v", vars)
+			}
+			if strings.HasSuffix(req.URL.Path, "verifiedFollowersQuery") {
+				t.Fatal("filtered list replaced full followers template")
+			}
+		}
+	}
+}
+
+func TestCabaCaseKeepsSeparateCacheEntries(t *testing.T) {
+	db := testDB(t)
+	if _, err := db.Exec(`INSERT INTO accounts VALUES ('1','acronym','','CABA','',0),
+	 ('2','titlecase','','Caba','',0),('3','lowercase','','caba','',0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localGeocode(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	if err := setPlaceScope(db, "Q414", ""); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM focused_accounts").Scan(&n); err != nil || n != 2 {
+		t.Fatalf("Argentine candidates: %d %v", n, err)
+	}
+}
+
+func TestReadingAndFollowCoverageAreSeparate(t *testing.T) {
+	db := testDB(t)
+	_, err := db.Exec(`
+	 INSERT INTO accounts VALUES ('1','aowner','','Canada','',0),('2','bowner','','France','',0),
+	  ('3','canadian','','Canada','',0),('4','french','','France','',0);
+	 INSERT INTO location_countries VALUES ('canada',16,'resolved',0),('france',142,'resolved',0);
+	 INSERT INTO frontier VALUES ('3','canadian',0),('4','french',0);
+	 INSERT INTO jobs VALUES ('1','Following','',1,1),('2','UserRepliesTimeline','',1,1);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for op, want := range map[string]string{"UserRepliesTimeline": "canadian", "Following": "french"} {
+		j, err := pending(db, []string{op}, 1, 1, true)
+		if err != nil || j.handle != want {
+			t.Errorf("%s scheduled %+v, want %s: %v", op, j, want, err)
+		}
+	}
+}
+
+func TestProfileEnrichmentTakesAFollowSlot(t *testing.T) {
+	db := testDB(t)
+	_, err := db.Exec(`
+	  INSERT INTO accounts VALUES ('1','seed','','France','',0),('2','connected','','','old bio',0),('3','unlinked','','','',0);
+	  INSERT INTO frontier VALUES ('1','seed',0),('2','connected',1),('3','unlinked',0);
+	  INSERT INTO follow_edges VALUES ('1','2');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := dispatcher{depth: 1, assigned: 5, profileEvery: 6}
+	j, _, err := d.claim(db, []string{"UserRepliesTimeline", "Following", profileLookup}, 1, true)
+	if err != nil || j.operation != profileLookup || j.handle != "connected" {
+		t.Fatalf("enrichment turn: %+v %v", j, err)
+	}
+	data := object{"user_result_by_screen_name": object{"result": object{
+		"__typename": "User", "rest_id": "2", "core": object{"screen_name": "connected"},
+		"location": object{"location": "Rwanda"},
+	}}}
+	if err := savePage(db, j, data, 1); err != nil {
+		t.Fatal(err)
+	}
+	var loc, bio string
+	var finished bool
+	err = db.QueryRow("SELECT a.location,a.bio,j.finished FROM accounts a JOIN jobs j ON j.account_key=a.id WHERE a.id='2' AND j.operation=?", profileLookup).Scan(&loc, &bio, &finished)
+	if err != nil || loc != "Rwanda" || bio != "old bio" || !finished {
+		t.Fatalf("saved profile: %q, %q, %v, %v", loc, bio, finished, err)
+	}
+}
+
+func TestExploresSecondHopWhileShallowQueueHasWork(t *testing.T) {
+	db := testDB(t)
+	_, err := db.Exec(`
+	  INSERT INTO accounts VALUES ('1','seed','','Canada','',0),('2','near','','France','',0),('3','deep','','Rwanda','',0);
+	  INSERT INTO seeds VALUES ('seed');
+	  INSERT INTO follow_edges VALUES ('1','2'),('2','3');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := expand(db, 1); err != nil {
+		t.Fatal(err)
+	}
+	d := dispatcher{depth: 1, autoDepth: true, assigned: 3}
+	j, _, err := d.claim(db, []string{"UserRepliesTimeline"}, 1, true)
+	if err != nil || j.handle != "deep" || d.depth != 1 {
+		t.Fatalf("deep exploration: %+v, depth %d %v", j, d.depth, err)
+	}
+	j, _, err = d.claim(db, []string{"UserRepliesTimeline"}, 1, true)
+	if err != nil || j.handle == "deep" {
+		t.Fatalf("ordinary next job: %+v %v", j, err)
+	}
+}
+
+func TestQLeverGatewayBacksOffAndRecovers(t *testing.T) {
+	now := time.Unix(1000, 0)
+	backoff := geoBackoff{batch: maxGeoBatch}
+	for _, step := range []struct {
+		batch int
+		wait  time.Duration
+	}{{24, time.Minute}, {12, 2 * time.Minute}, {8, 4 * time.Minute}, {8, 5 * time.Minute}} {
+		got := backoff.next(qleverGateway{status: 502}, now)
+		if got != step.wait || backoff.batch != step.batch {
+			t.Fatalf("gateway failure: wait %v, batch %d; want %v, %d", got, backoff.batch, step.wait, step.batch)
+		}
+	}
+	if got := backoff.next(qleverThrottle{until: now.Add(9 * time.Minute)}, now); got != 9*time.Minute || backoff.batch != 8 {
+		t.Fatalf("rate limit: wait %v, batch %d", got, backoff.batch)
+	}
+	if got := backoff.next(nil, now); got != time.Minute || backoff.batch != 16 || backoff.wait != 0 {
+		t.Fatalf("recovery: wait %v, batch %d, saved backoff %v", got, backoff.batch, backoff.wait)
 	}
 }

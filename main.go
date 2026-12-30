@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -69,6 +70,8 @@ func decode(r io.Reader, dst any) error {
 	return d.Decode(dst)
 }
 
+const locationKeySQL = `CASE WHEN trim(a.location) COLLATE BINARY = 'Caba' THEN 'Caba' ELSE lower(trim(a.location)) END`
+
 const schema = `
 CREATE TEMP TABLE IF NOT EXISTS claims (account_key TEXT, operation TEXT, PRIMARY KEY(account_key,operation)) WITHOUT ROWID;
 CREATE TEMP TABLE IF NOT EXISTS steer_rules (field TEXT, weight INTEGER, patterns TEXT);
@@ -111,12 +114,15 @@ CREATE TABLE IF NOT EXISTS job_retry (
  account_key TEXT, operation TEXT, after_unix INTEGER NOT NULL,
  PRIMARY KEY(account_key,operation)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS seed_search (
+ slot INTEGER PRIMARY KEY CHECK(slot=1), pages INTEGER NOT NULL, last_success INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS search_roots (account_id TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TEMP TABLE IF NOT EXISTS place_scope (country_qid INTEGER, area TEXT NOT NULL);
 CREATE TEMP VIEW IF NOT EXISTS focused_accounts AS
  SELECT a.id AS account_key,a.handle,0 AS depth
  FROM place_scope s JOIN accounts a ON a.protected=0 AND a.handle<>''
- LEFT JOIN location_countries g ON g.location=lower(trim(a.location))
+ LEFT JOIN location_countries g ON g.location=` + locationKeySQL + `
  WHERE (s.country_qid IS NULL OR g.country_qid=s.country_qid)
   AND (s.area='' OR instr(lower(a.location),s.area)>0)
   AND (SELECT count(*) FROM accounts other WHERE other.handle=a.handle)=1;
@@ -239,11 +245,52 @@ func isFollow(op string) bool { return op == "Following" || op == "Follows" || o
 func known(op string) bool {
 	switch op {
 	case "UserRepliesTimeline", "UserTweets", "UserTweetsAndReplies", "UserMedia",
-		"UserRepostsTimeline", "UserByScreenName", "UserByRestId", "SearchByRawQuery",
+		"UserRepostsTimeline", "UserOriginalsTimeline", "UserByScreenName", "UserByRestId", "SearchByRawQuery",
 		"TweetResultByRestId", "TweetDetail":
 		return true
 	}
 	return isFollow(op)
+}
+
+// The two filtered follower tabs provide valid edges, but only the full lists
+// are used as reusable live request templates.
+func captureOperation(name string) (operation string, reusable bool) {
+	switch name {
+	case "followingQuery":
+		return "Following", true
+	case "followersQuery":
+		return "Followers", true
+	case "verifiedFollowersQuery", "followersYouFollowQuery":
+		return "Followers", false
+	case "UserOriginalsTimeline":
+		return "UserOriginalsTimeline", false
+	}
+	return name, true
+}
+
+func xUserID(user object) string {
+	if id := first(at(user, "rest_id"), at(user, "id_str")); idPattern.MatchString(id) {
+		return id
+	}
+	raw := strings.TrimRight(at(user, "id"), "=")
+	for _, encoding := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
+		decoded, err := encoding.DecodeString(raw)
+		if err != nil {
+			continue
+		}
+		id, ok := strings.CutPrefix(string(decoded), "User:")
+		if ok && idPattern.MatchString(id) {
+			return id
+		}
+	}
+	return ""
+}
+
+func followOwner(data object) object {
+	if root := obj(obj(data["user_result_by_screen_name"])["result"]); root != nil {
+		return root
+	}
+	return obj(obj(data["user"])["result"])
 }
 
 func page(tx writer, data object, op, owner, source string) (string, bool, error) {
@@ -394,11 +441,12 @@ func importHAR(ctx context.Context, db *sql.DB, path string, sessions map[string
 			!strings.Contains(u.Path, "/graphql/") {
 			return nil
 		}
-		op := u.Path[strings.LastIndex(u.Path, "/")+1:]
+		name := u.Path[strings.LastIndex(u.Path, "/")+1:]
+		op, reusable := captureOperation(name)
 		if !known(op) || e.Request.Method == "OPTIONS" {
 			return nil
 		}
-		stats[fmt.Sprintf("%s/%d", op, e.Response.Status)]++
+		stats[fmt.Sprintf("%s/%d", name, e.Response.Status)]++
 		if e.Response.Status != http.StatusOK {
 			return nil
 		}
@@ -406,7 +454,7 @@ func importHAR(ctx context.Context, db *sql.DB, path string, sessions map[string
 		if err := decode(strings.NewReader(u.Query().Get("variables")), &vars); err != nil {
 			return nil
 		}
-		if e.Request.Method == "GET" {
+		if e.Request.Method == "GET" && reusable {
 			h := make(http.Header)
 			for _, item := range e.Request.Headers {
 				switch strings.ToLower(item.Name) {
@@ -427,33 +475,46 @@ func importHAR(ctx context.Context, db *sql.DB, path string, sessions map[string
 		}
 		var body object
 		if err := decode(r, &body); err != nil || obj(body["data"]) == nil {
-			stats[op+"/no JSON data"]++
+			stats[name+"/no JSON data"]++
 			return nil
 		}
+		data := obj(body["data"])
 		owner := first(at(vars, "userId"), at(vars, "user_id"), at(vars, "restId"))
-		if isFollow(op) && !idPattern.MatchString(owner) {
-			owner = first(at(body, "data", "user_result_by_screen_name", "result", "rest_id"), at(body, "data", "user", "result", "rest_id"))
+		if isFollow(op) {
+			root := followOwner(data)
+			if actual := xUserID(root); actual != "" {
+				owner = actual
+			}
+			if _, err := accountWithID(profiles, root, owner, first(at(vars, "screenName"), at(vars, "screen_name"))); err != nil {
+				return err
+			}
 		}
-		_, _, err = page(profiles, obj(body["data"]), op, owner, "har:"+op)
+		_, _, err = page(profiles, data, op, owner, "har:"+name)
 		return err
 	})
 	if err != nil {
 		return stats, nil, err
 	}
-	// Read final profile state. A protected result elsewhere in the same capture
-	// must not enter the public roster.
+	handles, err := profiles.publicHandles()
+	if err != nil {
+		return stats, nil, err
+	}
+	return stats, handles, tx.Commit()
+}
+
+func (profiles *harProfiles) publicHandles() ([]string, error) {
 	var handles []string
 	for id := range profiles.ids {
 		var handle string
 		var protected bool
-		if err := tx.QueryRow("SELECT handle,protected FROM accounts WHERE id=?", id).Scan(&handle, &protected); err != nil {
-			return stats, nil, err
+		if err := profiles.QueryRow("SELECT handle,protected FROM accounts WHERE id=?", id).Scan(&handle, &protected); err != nil {
+			return nil, err
 		}
 		if !protected && handlePattern.MatchString(handle) {
 			handles = append(handles, strings.ToLower(handle))
 		}
 	}
-	return stats, handles, tx.Commit()
+	return handles, nil
 }
 
 func importJSON(db *sql.DB, path string) error {
@@ -541,25 +602,31 @@ func expand(db writer, maxDepth int) error {
 	}
 
 	for depth := 0; depth < maxDepth; depth++ {
-		_, err := db.Exec(`WITH current AS (SELECT * FROM frontier WHERE depth=?),
-		  neighbours(id,handle) AS (
+		_, err := db.Exec(`WITH current AS MATERIALIZED (SELECT account_key,handle FROM frontier WHERE depth=?),
+		  neighbours(id,handle) AS MATERIALIZED (
 		   SELECT r.recipient_id,r.recipient_handle FROM reply_edges r JOIN current c ON r.replier_id=c.account_key
-		   UNION SELECT t.author_id,'' FROM current c JOIN tweets t ON t.parent_author_id=c.account_key
+		   UNION ALL SELECT t.author_id,'' FROM current c JOIN tweets t ON t.parent_author_id=c.account_key
 		       WHERE t.parent_author_id<>''
-		   UNION SELECT t.author_id,'' FROM current c JOIN tweets p ON p.author_id=c.account_key
+		   UNION ALL SELECT t.author_id,'' FROM current c JOIN tweets p ON p.author_id=c.account_key
 		       JOIN tweets t ON t.parent_id=p.id WHERE t.parent_author_id='' AND t.parent_id<>''
-		   UNION SELECT t.author_id,'' FROM current c JOIN tweets t ON t.parent_handle=c.handle
+		   UNION ALL SELECT t.author_id,'' FROM current c JOIN tweets t ON t.parent_handle=c.handle
 		       WHERE t.parent_author_id='' AND t.parent_handle<>''
 		       AND NOT EXISTS (SELECT 1 FROM tweets p WHERE p.id=t.parent_id)
-		   UNION SELECT e.followed_id,'' FROM follow_edges e JOIN current c ON e.follower_id=c.account_key
-		   UNION SELECT e.follower_id,'' FROM follow_edges e JOIN current c ON e.followed_id=c.account_key
+		   UNION ALL SELECT e.followed_id,'' FROM follow_edges e JOIN current c ON e.follower_id=c.account_key
+		   UNION ALL SELECT e.follower_id,'' FROM follow_edges e JOIN current c ON e.followed_id=c.account_key
+		  ),
+		  candidates(account_key,handle) AS (
+		   SELECT a.id,coalesce(nullif(a.handle,''),n.handle)
+		   FROM neighbours n JOIN accounts a ON a.id=n.id
+		   WHERE n.id<>'' AND a.protected=0
+		   UNION ALL
+		   SELECT coalesce(a.id,'@'||lower(n.handle)),coalesce(nullif(a.handle,''),n.handle)
+		   FROM neighbours n LEFT JOIN accounts a ON a.handle=n.handle
+		    AND (SELECT count(*) FROM accounts x WHERE x.handle=n.handle)=1
+		   WHERE n.id='' AND n.handle<>'' AND coalesce(a.protected,0)=0
 		  )
 		  INSERT INTO frontier
-		   SELECT coalesce(a.id,'@'||lower(n.handle)),coalesce(nullif(a.handle,''),n.handle),?
-		   FROM neighbours n LEFT JOIN accounts a ON a.id=n.id OR
-		    (n.id='' AND n.handle<>'' AND a.handle=n.handle AND (SELECT count(*) FROM accounts x WHERE x.handle=n.handle)=1)
-		   WHERE coalesce(a.protected,0)=0 AND coalesce(nullif(a.handle,''),n.handle)<>''
-		    AND (n.id='' OR a.id IS NOT NULL)
+		   SELECT DISTINCT account_key,handle,? FROM candidates WHERE handle<>''
 		   ON CONFLICT(account_key) DO UPDATE SET depth=excluded.depth WHERE depth>excluded.depth`, depth, depth+1)
 		if err != nil {
 			return err
@@ -578,40 +645,54 @@ func pending(db *sql.DB, operations []string, depth, pages int, world bool) (job
 }
 
 func pendingExploring(db *sql.DB, operations []string, depth, pages int, world, explore bool) (job, error) {
+	return pendingInDepth(db, operations, 0, depth, pages, world, explore)
+}
+
+func pendingInDepth(db *sql.DB, operations []string, minDepth, depth, pages int, world, explore bool) (job, error) {
 	var j job
 	marks := strings.TrimSuffix(strings.Repeat("?,", len(operations)), ",")
-	args := []any{depth, pages, world, explore}
+	args := []any{minDepth, depth, pages, world, explore}
 	for _, op := range operations {
 		args = append(args, op)
 	}
-	err := db.QueryRow(`WITH limits AS (SELECT ? AS depth, ? AS pages, ? AS world, ? AS explore),
+	err := db.QueryRow(`WITH limits AS (SELECT ? AS min_depth, ? AS depth, ? AS pages, ? AS world, ? AS explore),
 	 options(operation) AS (SELECT DISTINCT value FROM json_each(json_array(`+marks+`))),
 	 sampled AS MATERIALIZED (
-	  SELECT DISTINCT j.account_key,lower(trim(a.location)) AS raw,g.country_qid
+	  SELECT DISTINCT j.account_key,`+locationKeySQL+` AS raw,g.country_qid,
+	   CASE WHEN j.operation IN ('Following','Followers','Follows') THEN 'follows' ELSE 'reading' END AS pool
 	  FROM jobs j JOIN accounts a ON a.id=j.account_key
-	  LEFT JOIN location_countries g ON g.location=lower(trim(a.location))
+	  LEFT JOIN location_countries g ON g.location=`+locationKeySQL+`
 	  WHERE (SELECT world FROM limits) AND j.pages>0 AND trim(a.location)<>''
+	   AND j.operation IN ('Following','Followers','Follows','UserRepliesTimeline','SearchFrom')
 	 ),
 	 countries AS MATERIALIZED (
-	  SELECT country_qid,count(*) AS n FROM sampled WHERE country_qid IS NOT NULL GROUP BY country_qid
+	  SELECT pool,country_qid,count(*) AS n FROM sampled WHERE country_qid IS NOT NULL GROUP BY pool,country_qid
 	 ),
-	 coverage AS MATERIALIZED (SELECT raw,count(*) AS n FROM sampled GROUP BY raw)
+	 coverage AS MATERIALIZED (SELECT pool,raw,count(*) AS n FROM sampled GROUP BY pool,raw)
 	 SELECT f.account_key,coalesce(nullif(a.handle,''),f.handle),o.operation,coalesce(j.cursor,''),coalesce(j.pages,0)
 	 FROM queue_accounts f CROSS JOIN options o LEFT JOIN jobs j ON j.account_key=f.account_key AND j.operation=o.operation
 	 LEFT JOIN accounts a ON a.id=f.account_key
-	 LEFT JOIN location_countries g ON (SELECT world FROM limits) AND g.location=lower(trim(a.location))
-	 LEFT JOIN countries co ON co.country_qid=g.country_qid
+	 LEFT JOIN location_countries g ON (SELECT world FROM limits) AND g.location=`+locationKeySQL+`
+	 LEFT JOIN countries co ON co.country_qid=g.country_qid AND co.pool=
+	  CASE WHEN o.operation IN ('Following','Followers','Follows') THEN 'follows' ELSE 'reading' END
 	 LEFT JOIN job_retry retry ON retry.account_key=f.account_key AND retry.operation=o.operation
- LEFT JOIN coverage c ON c.raw=lower(trim(a.location))
+	 LEFT JOIN coverage c ON c.raw=`+locationKeySQL+` AND c.pool=
+	  CASE WHEN o.operation IN ('Following','Followers','Follows') THEN 'follows' ELSE 'reading' END
 	 WHERE NOT EXISTS (SELECT 1 FROM claims x WHERE x.account_key=f.account_key AND x.operation=o.operation)
 	  AND NOT EXISTS (SELECT 1 FROM claims x JOIN queue_accounts other ON other.account_key=x.account_key
 	   WHERE x.operation=o.operation AND other.handle=f.handle AND (x.account_key LIKE '@%' OR f.account_key LIKE '@%'))
 	  AND coalesce(retry.after_unix,0)<=unixepoch()
-	  AND f.depth<=(SELECT depth FROM limits) AND coalesce(j.finished,0)=0 AND coalesce(j.pages,0)<(SELECT pages FROM limits)
+	  AND f.depth BETWEEN (SELECT min_depth FROM limits) AND (SELECT depth FROM limits) AND coalesce(j.finished,0)=0 AND coalesce(j.pages,0)<(SELECT pages FROM limits)
 	  AND coalesce(a.protected,0)=0
 	  AND (f.account_key NOT LIKE '@%' OR NOT EXISTS (SELECT 1 FROM accounts x WHERE x.handle=f.handle))
 	  AND (o.operation NOT IN ('Following','Followers','Follows') OR a.id IS NOT NULL)
-	 ORDER BY CASE WHEN (SELECT world AND explore FROM limits) AND NOT EXISTS (SELECT 1 FROM place_scope)
+	  AND (o.operation <> 'ProfileLookup' OR (a.id IS NOT NULL AND trim(a.location)=''
+	    AND (EXISTS (SELECT 1 FROM follow_edges e WHERE e.follower_id=a.id)
+	      OR EXISTS (SELECT 1 FROM follow_edges e WHERE e.followed_id=a.id))))
+	 ORDER BY CASE WHEN o.operation='ProfileLookup' THEN EXISTS (
+	   SELECT 1 FROM jobs r WHERE r.account_key=a.id AND r.operation='UserRepliesTimeline' AND r.pages>0
+	 ) END,
+	 CASE WHEN (SELECT world AND explore FROM limits) AND NOT EXISTS (SELECT 1 FROM place_scope)
 		  THEN CASE WHEN trim(a.location)<>'' AND g.country_qid IS NULL AND coalesce(g.status,'')<>'ignored' THEN 0 ELSE 1 END END,
 	 CASE WHEN (SELECT world FROM limits) THEN coalesce(trim(a.location),'')='' END,
 	 CASE WHEN (SELECT world FROM limits) THEN g.country_qid IS NULL END,
@@ -626,10 +707,15 @@ func pendingExploring(db *sql.DB, operations []string, depth, pages int, world, 
 	return j, err
 }
 
-const searchFrom = "SearchFrom"
+const (
+	searchFrom    = "SearchFrom"
+	profileLookup = "ProfileLookup"
+	seedSearch    = "SeedSearch"
+	seedSearchKey = "#latest-seeds"
+)
 
 func request(ctx context.Context, t template, j job) (*http.Request, error) {
-	if !handlePattern.MatchString(j.handle) {
+	if j.operation != seedSearch && !handlePattern.MatchString(j.handle) {
 		return nil, errors.New("invalid account handle")
 	}
 	vars := make(object, len(t.vars))
@@ -639,9 +725,14 @@ func request(ctx context.Context, t template, j job) (*http.Request, error) {
 	delete(vars, "cursor")
 	if j.cursor != "" {
 		vars["cursor"] = j.cursor
+	} else if _, hasCursor := t.vars["cursor"]; hasCursor && isFollow(j.operation) {
+		vars["cursor"] = nil
 	}
 	switch j.operation {
-	case "UserRepliesTimeline":
+	case seedSearch:
+		vars["rawQuery"] = "-filter:retweets"
+		vars["product"] = "Latest"
+	case "UserRepliesTimeline", profileLookup:
 		vars["screenName"] = j.handle
 	case searchFrom:
 		vars["rawQuery"] = "from:" + j.handle
@@ -724,10 +815,18 @@ func sessionKey(host string, h http.Header) string {
 }
 
 type dispatcher struct {
-	mu        sync.Mutex
-	depth     int
-	autoDepth bool
-	assigned  int
+	mu               sync.Mutex
+	depth            int
+	autoDepth        bool
+	assigned         int
+	graphSinceSearch int
+	lastSeedAttempt  time.Time
+	seedEvery        int
+	activeWorldSeeds bool
+	profileEvery     int
+	lastProfile      int
+	deepExpanded     time.Time
+	deepForDepth     int
 }
 
 func (d *dispatcher) claim(db *sql.DB, ops []string, pages int, world bool) (job, time.Time, error) {
@@ -740,9 +839,31 @@ func (d *dispatcher) claim(db *sql.DB, ops []string, pages int, world bool) (job
 	if wait := time.Unix(until, 0); wait.After(time.Now()) {
 		return job{}, wait, nil
 	}
+	seedCapable := slices.Contains(ops, seedSearch) && d.seedEvery > 0
+	if seedCapable && d.graphSinceSearch >= d.seedEvery {
+		if j, err := d.claimSeedSearch(db); err != nil || j.operation != "" {
+			return j, time.Time{}, err
+		}
+	}
+	profileCapable := d.profileEvery > 0 && slices.Contains(ops, profileLookup)
+	ops = slices.DeleteFunc(slices.Clone(ops), func(op string) bool { return op == seedSearch || op == profileLookup })
 	explore := (d.assigned+1)%8 == 0
-	j, err := pendingExploring(db, ops, d.depth, pages, world, explore)
-	for d.autoDepth && errors.Is(err, sql.ErrNoRows) {
+	var j job
+	err := sql.ErrNoRows
+	if world && d.autoDepth && len(ops) > 0 && (d.assigned+1)%8 == 4 {
+		if d.deepForDepth != d.depth || time.Since(d.deepExpanded) >= time.Minute {
+			if err := expand(db, d.depth+1); err != nil {
+				return job{}, time.Time{}, err
+			}
+			d.deepForDepth = d.depth
+			d.deepExpanded = time.Now()
+		}
+		j, err = d.nextGraphJob(db, ops, d.depth+1, d.depth+1, pages, world, false, false)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		j, err = d.nextGraphJob(db, ops, 0, d.depth, pages, world, explore, profileCapable)
+	}
+	for d.autoDepth && len(ops) > 0 && errors.Is(err, sql.ErrNoRows) {
 		var active, deepest int
 		if e := db.QueryRow("SELECT (SELECT count(*) FROM claims), coalesce(max(depth),0) FROM frontier").Scan(&active, &deepest); e != nil {
 			return job{}, time.Time{}, e
@@ -761,7 +882,12 @@ func (d *dispatcher) claim(db *sql.DB, ops []string, pages int, world bool) (job
 		}
 		d.depth++
 		fmt.Fprintln(os.Stderr, "Expanding to depth", d.depth)
-		j, err = pendingExploring(db, ops, d.depth, pages, world, explore)
+		j, err = d.nextGraphJob(db, ops, 0, d.depth, pages, world, explore, profileCapable)
+	}
+	if seedCapable && errors.Is(err, sql.ErrNoRows) && time.Since(d.lastSeedAttempt) >= time.Minute {
+		if j, seedErr := d.claimSeedSearch(db); seedErr != nil || j.operation != "" {
+			return j, time.Time{}, seedErr
+		}
 	}
 	if err != nil {
 		return job{}, time.Time{}, err
@@ -771,7 +897,45 @@ func (d *dispatcher) claim(db *sql.DB, ops []string, pages int, world bool) (job
 		return job{}, time.Time{}, err
 	}
 	d.assigned++
+	if j.operation == profileLookup {
+		d.lastProfile = d.assigned
+	}
+	d.graphSinceSearch++
 	return j, time.Time{}, nil
+}
+
+func (d *dispatcher) nextGraphJob(db *sql.DB, ops []string, minDepth, maxDepth, pages int, world, explore, profileCapable bool) (job, error) {
+	for i := range ops {
+		op := ops[(d.assigned+i)%len(ops)]
+		j, err := pendingInDepth(db, []string{op}, minDepth, maxDepth, pages, world, explore)
+		if err == nil && isFollow(op) && profileCapable && d.assigned+1-d.lastProfile >= d.profileEvery {
+			enrichment, lookupErr := pendingInDepth(db, []string{profileLookup}, minDepth, maxDepth, 1, world, false)
+			if !errors.Is(lookupErr, sql.ErrNoRows) {
+				return enrichment, lookupErr
+			}
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return j, err
+		}
+	}
+	return job{}, sql.ErrNoRows
+}
+
+func (d *dispatcher) claimSeedSearch(db *sql.DB) (job, error) {
+	result, err := db.Exec(`INSERT OR IGNORE INTO claims
+	 SELECT ?,? WHERE NOT EXISTS
+	  (SELECT 1 FROM job_retry WHERE account_key=? AND operation=? AND after_unix>unixepoch())`,
+		seedSearchKey, seedSearch, seedSearchKey, seedSearch)
+	if err != nil {
+		return job{}, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return job{}, err
+	}
+	d.graphSinceSearch = 0
+	d.lastSeedAttempt = time.Now()
+	return job{key: seedSearchKey, operation: seedSearch, depthLimit: d.depth}, nil
 }
 
 func (d *dispatcher) throttle(db *sql.DB, until time.Time) error {
@@ -782,8 +946,8 @@ func (d *dispatcher) throttle(db *sql.DB, until time.Time) error {
 	return err
 }
 
-func run(ctx context.Context, db *sql.DB, sessions map[string]map[string]template, incoming, world bool, depth, pages int, delay time.Duration) error {
-	d := dispatcher{depth: depth, autoDepth: depth < 0}
+func run(ctx context.Context, db *sql.DB, sessions map[string]map[string]template, incoming, world bool, depth, pages int, delay time.Duration, seedEvery, profileEvery int, activeWorldSeeds bool) error {
+	d := dispatcher{depth: depth, autoDepth: depth < 0, seedEvery: seedEvery, profileEvery: profileEvery, activeWorldSeeds: activeWorldSeeds}
 	if d.autoDepth {
 		d.depth = 1
 	}
@@ -802,7 +966,7 @@ func run(ctx context.Context, db *sql.DB, sessions map[string]map[string]templat
 
 func (d *dispatcher) worker(ctx context.Context, db *sql.DB, templates map[string]template, incoming, world bool, pages int, delay time.Duration) error {
 	var ops []string
-	for _, op := range []string{"UserRepliesTimeline", "Following", "Follows", "Followers", "SearchByRawQuery", searchFrom} {
+	for _, op := range []string{"UserRepliesTimeline", "Following", "Follows", "Followers", "SearchByRawQuery", searchFrom, seedSearch, profileLookup} {
 		t, ok := templates[op]
 		if !ok || (op == "SearchByRawQuery" && !incoming) || (op == "Followers" && templates["Follows"].u != nil) {
 			continue
@@ -881,7 +1045,11 @@ func (d *dispatcher) fetch(ctx context.Context, db *sql.DB, client *http.Client,
 		}
 		return fmt.Errorf("%s request failed (%T), job still queued", j.operation, err)
 	}
-	fmt.Fprintf(os.Stderr, "%s @%s page %d: %d\n", j.operation, j.handle, j.pages+1, resp.StatusCode)
+	if j.operation == seedSearch {
+		fmt.Fprintf(os.Stderr, "%s -filter:retweets: %d\n", j.operation, resp.StatusCode)
+	} else {
+		fmt.Fprintf(os.Stderr, "%s @%s page %d: %d\n", j.operation, j.handle, j.pages+1, resp.StatusCode)
+	}
 	if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == 200 && resp.Header.Get("x-rate-limit-remaining") == "0") {
 		wait := cooldownUntil(resp.Header, time.Now())
 		if err := d.throttle(db, wait); err != nil {
@@ -903,49 +1071,124 @@ func (d *dispatcher) fetch(ctx context.Context, db *sql.DB, client *http.Client,
 	var body object
 	err = decode(io.LimitReader(resp.Body, 32<<20), &body)
 	resp.Body.Close()
-	if errs, ok := body["errors"].([]any); ok && len(errs) > 0 {
-		for _, value := range errs {
-			if at(obj(value), "code") == "88" {
-				wait := cooldownUntil(resp.Header, time.Now())
-				if err := d.throttle(db, wait); err != nil {
-					return err
-				}
-				err = errRateLimit
-				break
+	if err != nil {
+		return fmt.Errorf("%s returned unreadable JSON, job still queued", j.operation)
+	}
+	data := obj(body["data"])
+	errs, _ := body["errors"].([]any)
+	if len(errs) > 0 {
+		rateLimited, details := describeGraphQLErrors(errs)
+		if rateLimited {
+			if err := d.throttle(db, cooldownUntil(resp.Header, time.Now())); err != nil {
+				return err
+			}
+			fmt.Fprintln(os.Stderr, j.operation, "GraphQL rate limit:", details)
+		}
+		if len(data) > 0 {
+			if err := d.saveResponse(db, j, data, depth, true); err != nil {
+				return err
 			}
 		}
-		if errors.Is(err, errRateLimit) {
+		if rateLimited {
 			return nil
 		}
-		return fmt.Errorf("%s returned GraphQL errors, job still queued", j.operation)
+		return fmt.Errorf("%s returned GraphQL errors (%s), job still queued", j.operation, details)
 	}
-	if err != nil || obj(body["data"]) == nil {
+	if data == nil {
 		return fmt.Errorf("%s returned no JSON data, job still queued", j.operation)
 	}
-	return savePage(db, j, obj(body["data"]), depth)
+	return d.saveResponse(db, j, data, depth, false)
 }
 
-var errRateLimit = errors.New("rate limited")
+var safeGraphQLCode = regexp.MustCompile(`^(?:[0-9]{1,6}|[A-Z][A-Z_]{0,29})$`)
+
+func describeGraphQLErrors(errs []any) (bool, string) {
+	var details []string
+	rateLimited := false
+	for _, item := range errs {
+		e := obj(item)
+		code := first(at(e, "code"), at(e, "extensions", "code"))
+		message := strings.ToLower(at(e, "message"))
+		reason := "unspecified reason"
+		switch {
+		case code == "88", code == "429", code == "RATE_LIMITED", code == "TOO_MANY_REQUESTS", strings.Contains(message, "rate limit"), strings.Contains(message, "too many requests"):
+			reason = "rate limit"
+			rateLimited = true
+		case strings.Contains(message, "suspend"):
+			reason = "account suspended"
+		case strings.Contains(message, "not found"), strings.Contains(message, "does not exist"):
+			reason = "requested resource not found"
+		case strings.Contains(message, "protected"):
+			reason = "protected account"
+		case strings.Contains(message, "not authorized"), strings.Contains(message, "unauthorized"), strings.Contains(message, "forbidden"):
+			reason = "access denied"
+		case strings.Contains(message, "internal"), strings.Contains(message, "temporar"), strings.Contains(message, "timeout"):
+			reason = "service error"
+		}
+		if safeGraphQLCode.MatchString(code) {
+			reason = code + ": " + reason
+		}
+		if !slices.Contains(details, reason) && len(details) < 5 {
+			details = append(details, reason)
+		}
+	}
+	return rateLimited, strings.Join(details, "; ")
+}
+
+func (d *dispatcher) saveResponse(db *sql.DB, j job, data object, depth int, partial bool) error {
+	if j.operation == seedSearch {
+		added, err := saveSeedSearchData(db, data, depth, d.activeWorldSeeds, worldSeedFile, partial)
+		if err == nil {
+			fmt.Fprintln(os.Stderr, "New live-search seeds:", added)
+		}
+		return err
+	}
+	return savePageData(db, j, data, depth, partial)
+}
+
 var errSessionRejected = errors.New("session rejected")
 
 func savePage(db *sql.DB, j job, data object, depth int) error {
+	return savePageData(db, j, data, depth, false)
+}
+
+func savePageData(db *sql.DB, j job, data object, depth int, partial bool) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if isFollow(j.operation) {
+		if actual := xUserID(followOwner(data)); actual != "" && actual != j.key {
+			return errors.New("follow-list response has a different account ID, job still queued")
+		}
+	}
+	if j.operation == profileLookup {
+		root := followOwner(data)
+		if actual := xUserID(root); actual != "" && actual != j.key {
+			return errors.New("profile response has a different account ID, job still queued")
+		} else if actual == "" && !partial {
+			return errors.New("profile response contains no recognised account, job still queued")
+		} else if actual != "" {
+			if _, err := accountWithID(tx, root, actual, j.handle); err != nil {
+				return err
+			}
+		}
+	}
 	next, found, err := page(tx, data, j.operation, j.key, "live:"+j.operation)
 	if err != nil {
 		return err
 	}
-	if !found {
-		return fmt.Errorf("%s response contains no recognised timeline, job still queued", j.operation)
-	}
-	if _, err := tx.Exec("INSERT OR REPLACE INTO jobs VALUES(?,?,?,?,?)", j.key, j.operation, next, j.pages+1, next == "" || next == j.cursor); err != nil {
-		return err
-	}
-	if _, err := tx.Exec("DELETE FROM job_retry WHERE account_key=? AND operation=?", j.key, j.operation); err != nil {
-		return err
+	if !partial {
+		if !found && j.operation != profileLookup {
+			return fmt.Errorf("%s response contains no recognised timeline, job still queued", j.operation)
+		}
+		if _, err := tx.Exec("INSERT OR REPLACE INTO jobs VALUES(?,?,?,?,?)", j.key, j.operation, next, j.pages+1, next == "" || next == j.cursor); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM job_retry WHERE account_key=? AND operation=?", j.key, j.operation); err != nil {
+			return err
+		}
 	}
 	if j.operation == searchFrom {
 		if _, err := tx.Exec("INSERT OR IGNORE INTO search_roots VALUES(?)", j.key); err != nil {
@@ -958,6 +1201,52 @@ func savePage(db *sql.DB, j job, data object, depth int) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+func saveSeedSearch(db *sql.DB, data object, depth int, active bool, roster string) (int, error) {
+	return saveSeedSearchData(db, data, depth, active, roster, false)
+}
+
+func saveSeedSearchData(db *sql.DB, data object, depth int, active bool, roster string, partial bool) (int, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	profiles := &harProfiles{Tx: tx, ids: make(map[string]bool)}
+	_, found, err := page(profiles, data, seedSearch, "", "live:"+seedSearch)
+	if err != nil {
+		return 0, err
+	}
+	if !found && !partial {
+		return 0, errors.New("seed search response contains no recognised timeline")
+	}
+	handles, err := profiles.publicHandles()
+	if err != nil {
+		return 0, err
+	}
+	if active {
+		if err := insertSeeds(tx, handles); err != nil {
+			return 0, err
+		}
+		if err := expand(tx, depth); err != nil {
+			return 0, err
+		}
+	}
+	if !partial {
+		if _, err := tx.Exec(`INSERT INTO seed_search VALUES(1,1,unixepoch())
+	 ON CONFLICT(slot) DO UPDATE SET pages=pages+1,last_success=excluded.last_success`); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec("DELETE FROM job_retry WHERE account_key=? AND operation=?", seedSearchKey, seedSearch); err != nil {
+			return 0, err
+		}
+	}
+	added, err := mergeSeedRoster(roster, handles)
+	if err != nil {
+		return 0, err
+	}
+	return added, tx.Commit()
 }
 
 func main() {
@@ -985,7 +1274,9 @@ func mainErr() error {
 	area := flag.String("area", "", "Search recent posts from indexed accounts whose profile location contains this text")
 	refresh := flag.Bool("refresh", false, "Restart focused searches from their first page")
 	incoming := flag.Bool("incoming", false, "Also search for publicly indexed incoming replies")
-	delay := flag.Duration("delay", 10*time.Second, "Minimum pause after each request")
+	profileEvery := flag.Int("profile-every", 6, "Replace a follow-list request with profile enrichment at most this often (0 disables it)")
+	seedEvery := flag.Int("seed-every", 2, "Run a broad Latest search after this many graph requests (0 disables it)")
+	delay := flag.Duration("delay", 3*time.Second, "Minimum pause after each request")
 	pages := flag.Int("pages", 2, "Page limit per account and operation")
 	depth := flag.Int("depth", -1, "Maximum distance from a seed (-1 grows as needed)")
 	flag.Parse()
@@ -1027,8 +1318,8 @@ func mainErr() error {
 		fmt.Fprintln(os.Stderr, "Offline import. Use -live to send requests to X.")
 	}
 
-	if *pages < 1 || *depth < -1 || *delay < 10*time.Second {
-		return errors.New("require pages >= 1, depth >= -1, and delay >= 10s")
+	if *pages < 1 || *depth < -1 || *delay < 1*time.Second || *seedEvery < 0 || *profileEvery < 0 {
+		return errors.New("require pages >= 1, depth >= -1, delay >= 1s and non-negative seed-every and profile-every")
 	}
 	f, err := os.OpenFile(*dbPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -1114,7 +1405,7 @@ func mainErr() error {
 	if err := expand(db, initialDepth); err != nil {
 		return err
 	}
-	if *localGeo {
+	if *localGeo || *geoBatches > 0 {
 		count, err := localGeocode(context.Background(), db)
 		if err != nil {
 			return err
@@ -1132,7 +1423,7 @@ func mainErr() error {
 					return err
 				}
 			}
-			n, err := geocodeBatch(ctx, db, geoClient, qleverWikidata)
+			n, err := geocodeBatch(ctx, db, geoClient, qleverWikidata, maxGeoBatch)
 			if err != nil {
 				return err
 			}
@@ -1162,16 +1453,29 @@ func mainErr() error {
 				} else {
 					delete(sessions, key)
 				}
-			} else if err := addRepliesTemplate(templates); err != nil {
-				delete(sessions, key)
-				fmt.Fprintln(os.Stderr, "Skipping session:", err)
+			} else {
+				if *seedEvery > 0 {
+					if t, ok := templates["SearchByRawQuery"]; ok {
+						templates[seedSearch] = t
+					}
+				}
+				if *profileEvery > 0 {
+					if t, ok := templates["UserByScreenName"]; ok {
+						templates[profileLookup] = t
+					}
+				}
+				if err := addRepliesTemplate(templates); err != nil && templates[seedSearch].u == nil &&
+					templates["Following"].u == nil && templates["Followers"].u == nil && templates["Follows"].u == nil {
+					delete(sessions, key)
+					fmt.Fprintln(os.Stderr, "Skipping session:", err)
+				}
 			}
 		}
 		if len(sessions) == 0 {
 			if focused {
 				return errors.New("focused mode needs an authenticated SearchByRawQuery capture")
 			}
-			return errors.New("no sessions with a usable replies operation")
+			return errors.New("no sessions with a usable discovery operation")
 		}
 		if focused {
 			*depth = 0
@@ -1199,27 +1503,12 @@ func mainErr() error {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				for {
-					if _, err := localGeocode(ctx, db); err != nil && ctx.Err() == nil {
-						fmt.Fprintln(os.Stderr, "Local location lookup:", err)
-					}
-					wait := time.Minute
-					if _, err := geocodeBatch(ctx, db, geoClient, qleverWikidata); err != nil && ctx.Err() == nil {
-						fmt.Fprintln(os.Stderr, "Location lookup:", err)
-						var throttled qleverThrottle
-						if errors.As(err, &throttled) {
-							wait = max(wait, time.Until(throttled.until))
-						}
-					}
-					if pause(ctx, wait) != nil {
-						return
-					}
-				}
+				geocodeLocations(ctx, db, geoClient)
 			}()
 			defer func() { cancel(); <-done }()
 		}
 
-		if err := run(ctx, db, sessions, *incoming, *world, *depth, *pages, *delay); err != nil && !errors.Is(err, context.Canceled) {
+		if err := run(ctx, db, sessions, *incoming, *world, *depth, *pages, *delay, *seedEvery, *profileEvery, filepath.Clean(*seeds) == worldSeedFile); err != nil && !errors.Is(err, context.Canceled) {
 			return err
 		}
 	}
@@ -1230,6 +1519,11 @@ func mainErr() error {
 		}
 		fmt.Printf("%s\t%d\n", table, n)
 	}
+	var searchPages int
+	if err := db.QueryRow("SELECT coalesce(max(pages),0) FROM seed_search").Scan(&searchPages); err != nil {
+		return err
+	}
+	fmt.Printf("seed_search_pages\t%d\n", searchPages)
 	return nil
 }
 
@@ -1357,8 +1651,10 @@ func placeParts(raw string) []string {
 	return parts
 }
 
-var placeText = regexp.MustCompile(`^[\p{L}\p{M} .’'\-]+$`)
-var qid = regexp.MustCompile(`^Q[1-9][0-9]*$`)
+var (
+	placeText = regexp.MustCompile(`^[\p{L}\p{M} .’'\-]+$`)
+	qid       = regexp.MustCompile(`^Q[1-9][0-9]*$`)
+)
 
 func pickPlace(parts []string, matches map[string][]place) (place, string) {
 	if len(parts) == 0 {
@@ -1439,6 +1735,64 @@ func exactCountry(matches []place) (place, string) {
 	return place{}, ""
 }
 
+const maxGeoBatch = 48
+
+type qleverGateway struct {
+	status     int
+	retryUntil time.Time
+}
+
+func (e qleverGateway) Error() string {
+	return fmt.Sprintf("QLever returned HTTP %d", e.status)
+}
+
+type geoBackoff struct {
+	batch int
+	wait  time.Duration
+}
+
+func (b *geoBackoff) next(err error, now time.Time) time.Duration {
+	if err == nil {
+		b.batch = min(maxGeoBatch, b.batch+8)
+		b.wait = 0
+		return time.Minute
+	}
+	var throttle qleverThrottle
+	if errors.As(err, &throttle) {
+		return max(time.Minute, throttle.until.Sub(now))
+	}
+	var gateway qleverGateway
+	var network net.Error
+	if errors.As(err, &gateway) || (errors.As(err, &network) && network.Timeout()) {
+		b.batch = max(8, b.batch/2)
+		b.wait = min(5*time.Minute, max(time.Minute, 2*b.wait))
+		return max(b.wait, gateway.retryUntil.Sub(now))
+	}
+	return time.Minute
+}
+
+func geocodeLocations(ctx context.Context, db *sql.DB, client *http.Client) {
+	backoff := geoBackoff{batch: maxGeoBatch}
+	var nextOnline time.Time
+	for ctx.Err() == nil {
+		if _, err := localGeocode(ctx, db); err != nil && ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "Local location lookup:", err)
+		}
+		if !time.Now().Before(nextOnline) {
+			_, err := geocodeBatch(ctx, db, client, qleverWikidata, backoff.batch)
+			now := time.Now()
+			nextOnline = now.Add(backoff.next(err, now))
+			if err != nil && ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "Location lookup: %v. Next QLever attempt at %s (up to %d locations).\n",
+					err, nextOnline.Format(time.RFC3339), backoff.batch)
+			}
+		}
+		if pause(ctx, time.Minute) != nil {
+			return
+		}
+	}
+}
+
 type qleverThrottle struct{ until time.Time }
 
 func (t qleverThrottle) Error() string {
@@ -1490,6 +1844,14 @@ SELECT DISTINCT ?name ?place ?country ?region WHERE {
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, qleverThrottle{cooldownUntil(resp.Header, time.Now())}
 	}
+	if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
+		failure := qleverGateway{status: resp.StatusCode}
+		if resp.Header.Get("Retry-After") != "" {
+			failure.retryUntil = cooldownUntil(resp.Header, time.Now())
+		}
+		return nil, failure
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("QLever returned HTTP %d", resp.StatusCode)
 	}
@@ -1521,17 +1883,17 @@ SELECT DISTINCT ?name ?place ?country ?region WHERE {
 	return matches, nil
 }
 
-func geocodeBatch(ctx context.Context, db *sql.DB, client *http.Client, endpoint string) (int, error) {
+func geocodeBatch(ctx context.Context, db *sql.DB, client *http.Client, endpoint string, limit int) (int, error) {
 	rows, err := db.QueryContext(ctx, `
-	 SELECT lower(trim(a.location)),min(trim(a.location))
+	 SELECT `+locationKeySQL+`,min(trim(a.location))
 	 FROM accounts a
-	 LEFT JOIN location_countries g ON g.location=lower(trim(a.location))
+	 LEFT JOIN location_countries g ON g.location=`+locationKeySQL+`
 	 WHERE a.protected=0 AND trim(a.location)<>'' AND
 	  (g.location IS NULL OR (g.status IN ('unresolved','ambiguous') AND g.checked<unixepoch()-2592000))
-	 GROUP BY lower(trim(a.location))
+	 GROUP BY `+locationKeySQL+`
 	 ORDER BY max(EXISTS (SELECT 1 FROM frontier f WHERE f.account_key=a.id
-	  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.account_key=a.id AND j.pages>0))) DESC,
-	  count(*) DESC,lower(trim(a.location)) LIMIT 32`)
+	  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.account_key=a.id AND j.operation='UserRepliesTimeline' AND j.pages>0))) DESC,
+	  count(*) DESC,`+locationKeySQL+` LIMIT ?`, limit)
 	if err != nil {
 		return 0, err
 	}
@@ -1649,15 +2011,28 @@ func loadCountryReference(data string) (map[string]int64, map[string]int64) {
 	return names, codes
 }
 
-var locationSeparators = strings.NewReplacer(" - ", ",", " – ", ",", " — ", ",", "- ", ",", "，", ",", "،", ",", "·", ",", "•", ",")
-var countryFlag = regexp.MustCompile("[\\x{1F1E6}-\\x{1F1FF}]{2}")
-var nonPlaces = strings.Fields("africa america asia congo earth europe everywhere global home internet jupiter korea nowhere somewhere tierra universe world worldwide")
-var localAliases = map[string]int64{
-	"us": 30, "u.s.": 30, "usa": 30, "u.s.a.": 30, "uk": 145, "u.k.": 145,
-	"england": 145, "scotland": 145, "wales": 145, "united kingdom": 145,
-	"uae": 878, "u.a.e.": 878, "brasil": 155, "norge": 20, "österreich": 40,
-	"日本": 17, "ישראל": 801, "kingdom of saudi arabia": 851, "hashemite kingdom of jordan": 810, "المملكة الأردنية الهاشمية": 810,
-	"東京": 17, "nairobi kenya": 114, "ciudad autónoma de buenos aire": 414, "ciudad autónoma de buenos aires": 414,
+var (
+	locationSeparators = strings.NewReplacer(" - ", ",", " – ", ",", " — ", ",", "- ", ",", "，", ",", "،", ",", "·", ",", "•", ",")
+	countryFlag        = regexp.MustCompile("[\\x{1F1E6}-\\x{1F1FF}]{2}")
+	nonPlaces          = strings.Fields("africa america art asia congo earth europe everywhere global here home internet jupiter korea lost mars moon nowhere saturn she somewhere tierra universe world worldwide")
+	localAliases       = map[string]int64{
+		"us": 30, "u.s.": 30, "usa": 30, "u.s.a.": 30, "uk": 145, "u.k.": 145,
+		"the netherlands": 55, "england": 145, "scotland": 145, "wales": 145, "united kingdom": 145,
+		"uae": 878, "u.a.e.": 878, "brasil": 155, "norge": 20, "österreich": 40,
+		"日本": 17, "ישראל": 801, "ksa": 851, "k.s.a.": 851, "kingdom of saudi arabia": 851, "hashemite kingdom of jordan": 810, "المملكة الأردنية الهاشمية": 810,
+		"東京": 17, "nairobi kenya": 114, "ciudad autónoma de buenos aire": 414, "ciudad autónoma de buenos aires": 414,
+	}
+)
+
+// These defaults apply to the complete label. A qualified homonym continues
+// through the ordinary country and place checks.
+var prominentPlaces = map[string]int64{
+	"abuja": 1033, "asunción": 733, "asuncion": 733,
+	"bangkok": 869, "belo horizonte": 155,
+	"dubai": 878, "johannesburg": 258, "kuala lumpur": 833,
+	"lagos": 1033, "nairobi": 114, "new delhi": 668, "riyadh": 851,
+	"niger, nigeria": 1033, "puerto rico, usa": 1183,
+	"london": 145, "madrid": 29, "new york": 30, "paris": 142, "toronto": 16,
 }
 
 func titleLocation(s string) string {
@@ -1672,7 +2047,7 @@ func titleLocation(s string) string {
 
 func ambiguousCountryName(name string) bool {
 	switch strings.ToLower(name) {
-	case "georgia", "granada", "jersey":
+	case "caba", "georgia", "granada", "jersey", "rj":
 		return true
 	}
 	return false
@@ -1705,7 +2080,13 @@ func localCountry(raw string) (int64, string) {
 	text = strings.TrimSpace(text)
 	key := strings.ToLower(strings.Join(strings.Fields(text), " "))
 	switch key {
-	case "planet earth", "city of angels", "the internet", "north america", "south america", "milky way", "gotham city", "places", "decimal":
+	case "caba":
+		if text == "Caba" {
+			return 0, "ambiguous"
+		}
+	case "rj":
+		return 0, "ambiguous"
+	case "planet earth", "city of angels", "the internet", "north america", "south america", "milky way", "gotham", "gotham city", "hell", "places", "decimal":
 		return 0, "ignored"
 	}
 	if slices.Contains(nonPlaces, key) {
@@ -1716,6 +2097,12 @@ func localCountry(raw string) (int64, string) {
 		return 0, "flag_hint"
 	}
 	id := countryName(text)
+	if id == 0 {
+		id = prominentPlaces[key]
+	}
+	if key == "caba" {
+		id = 414
+	}
 	parts := strings.Split(locationSeparators.Replace(text), ",")
 	if id == 0 && len(parts) > 1 && len(parts) <= 4 {
 		// A country named explicitly at the end counts even when the city spelling
@@ -1748,10 +2135,10 @@ func localCountry(raw string) (int64, string) {
 
 func localGeocode(ctx context.Context, db *sql.DB) (int, error) {
 	rows, err := db.QueryContext(ctx, `
-	 SELECT lower(trim(a.location)),min(trim(a.location)),g.country_qid,coalesce(g.status,'')
-	 FROM accounts a LEFT JOIN location_countries g ON g.location=lower(trim(a.location))
+	 SELECT `+locationKeySQL+`,min(trim(a.location)),g.country_qid,coalesce(g.status,'')
+	 FROM accounts a LEFT JOIN location_countries g ON g.location=`+locationKeySQL+`
 	 WHERE a.protected=0 AND trim(a.location)<>''
-	 GROUP BY lower(trim(a.location))`)
+	 GROUP BY `+locationKeySQL+``)
 	if err != nil {
 		return 0, err
 	}
@@ -1824,10 +2211,14 @@ func stampHAR(path string) (harStamp, error) {
 }
 
 func mergeWorldSeeds(handles []string) (int, error) {
+	return mergeSeedRoster(worldSeedFile, handles)
+}
+
+func mergeSeedRoster(path string, handles []string) (int, error) {
 	if len(handles) == 0 {
 		return 0, nil
 	}
-	lock, err := os.OpenFile(worldSeedFile+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return 0, err
 	}
@@ -1835,7 +2226,7 @@ func mergeWorldSeeds(handles []string) (int, error) {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 		return 0, err
 	}
-	return appendSeedFile(worldSeedFile, handles)
+	return appendSeedFile(path, handles)
 }
 
 func appendSeedFile(path string, handles []string) (int, error) {
@@ -1864,7 +2255,7 @@ func appendSeedFile(path string, handles []string) (int, error) {
 		return 0, err
 	}
 	defer os.Remove(f.Name())
-	mode := os.FileMode(0644)
+	mode := os.FileMode(0o644)
 	if st, err := os.Stat(path); err == nil {
 		mode = st.Mode().Perm()
 	}
@@ -1889,17 +2280,25 @@ func appendSeedFile(path string, handles []string) (int, error) {
 	return len(added), nil
 }
 
+func insertSeeds(tx writer, handles []string) error {
+	for _, handle := range handles {
+		if _, err := tx.Exec("INSERT OR IGNORE INTO seeds VALUES(?)", handle); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func enqueueHARSeeds(db *sql.DB, handles []string, depth int) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, handle := range handles {
-		if _, err := tx.Exec("INSERT OR IGNORE INTO seeds VALUES(?)", handle); err != nil {
-			return err
-		}
+	if err := insertSeeds(tx, handles); err != nil {
+		return err
 	}
+
 	var deepest int
 	if err := tx.QueryRow("SELECT coalesce(max(depth),0) FROM frontier").Scan(&deepest); err != nil {
 		return err
