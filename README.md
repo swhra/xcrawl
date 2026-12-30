@@ -2,7 +2,7 @@
 
 *πολλῶν δ᾽ ἀνθρώπων ἴδεν ἄστεα καὶ νόον ἔγνω.*
 
-*He saw the cities of many men and came to know their minds.*
+*Of many men he saw their cities and came to know their minds.*
 
 Homer, *Odyssey*, I.3
 
