@@ -130,7 +130,7 @@ I want to use each response nose to tail, as at St John. A profile or follow-lis
 
 ## How the queue chooses
 
-<img width="600" height="362" alt="Weirdness-first graph search algorithm." src="https://github.com/user-attachments/assets/f3719877-c2d3-4552-94f1-30d4e2cde700" />
+<img width="600" height="432" alt="Weirdness-first graph search algorithm." src="https://github.com/user-attachments/assets/9acd10b5-11e4-4671-88e4-262b29d65a0a" />
 
 The default world crawl starts with the seeds and accounts one hop away. It widens by a hop when there are no ready jobs within the current depth, no jobs in flight, and another layer of the graph is reachable. Use `-depth N` for a fixed maximum distance. The default in world mode is one page per account per operation. Use `-pages N` to collect more. If there is no ready work and the graph cannot widen, the program waits a minute and checks again.
 
